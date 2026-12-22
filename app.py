@@ -1,4 +1,4 @@
-import base64,hmac,os,json,threading,queue,secrets,csv,io,re,copy,hashlib
+import time,base64,hmac,os,json,threading,queue,secrets,csv,io,re,copy,hashlib
 from pathlib import Path
 from fastapi import FastAPI,Request,HTTPException
 from fastapi.responses import HTMLResponse,Response
@@ -139,23 +139,37 @@ def fill(page,r,profile):
         expect(target).to_have_attribute('aria-pressed','true')
         expect(row.locator('button.skillRatingCircleBtn[aria-pressed="true"]')).to_have_count(1)
     return len(chosen)
+def resources():
+    def read(path):
+        try: return Path(path).read_text().strip()
+        except OSError: return ''
+    def mb(value):
+        return round(int(value)/1048576,1) if value.isdigit() else None
+    return {'memory_mb':mb(read('/sys/fs/cgroup/memory.current') or read('/sys/fs/cgroup/memory/memory.usage_in_bytes')),'limit_mb':mb(read('/sys/fs/cgroup/memory.max') or read('/sys/fs/cgroup/memory/memory.limit_in_bytes')),'memory_events':read('/sys/fs/cgroup/memory.events'),'cpu_stat':read('/sys/fs/cgroup/cpu.stat'),'engine':'Chromium' if CLOUD else 'Firefox'}
+
 def worker():
     global busy,connected,remote_image,remote_preview
-    pw=ctx=page=None
+    pw=ctx=page=browser=None
     while True:
         action,d=jobs.get()
         try:
             if action=='connect':
-                if ctx: ctx.close(); pw.stop()
+                if ctx: ctx.close()
+                if browser: browser.close()
+                if pw: pw.stop()
+                pw=ctx=page=browser=None
                 remote_image=remote_preview=None
                 connected=False; pw=bot.sync_playwright().start()
                 if CLOUD:
-                    browser=pw.firefox.launch(headless=True)
+                    browser=pw.chromium.launch(headless=True,args=["--disable-dev-shm-usage","--disable-gpu","--renderer-process-limit=1","--disable-background-networking"])
                     saved=db.settings.find_one({'_id':'cloud_session'})
                     ctx=browser.new_context(viewport={'width':1000,'height':750}, **({'storage_state':json.loads(cipher.decrypt(saved['data'].encode()))} if saved else {}))
+                    ctx.route('**/*',lambda route: route.abort() if route.request.resource_type in ('media','font') else route.continue_())
                     page=ctx.new_page(); page.goto(bot.BASE,wait_until='domcontentloaded'); remote_image=page.screenshot(); logs.append('Remote browser opened. Sign in using remote controls.')
                 else:
                     ctx=pw.firefox.launch_persistent_context(str(ROOT/'private_browser'),headless=False); page=ctx.pages[0] if ctx.pages else ctx.new_page(); page.goto(bot.BASE); connected=True; logs.append('Login window opened. Sign in before collecting.')
+            elif action=='disconnect':
+                pass
             elif action in ('remote_click','remote_type','remote_key','remote_refresh','remote_save','remote_clear'):
                 if not CLOUD or not page: raise ValueError('Open remote browser first')
                 if action=='remote_click': page.mouse.click(float(d['x']),float(d['y']))
@@ -201,7 +215,7 @@ def worker():
                         key=r['feedback_url']
                         if m['progress'].get(key) in ('SUCCESS','SUCCESS_MANUAL','IN_FLIGHT','UNCERTAIN'):
                             activity['done']+=1; continue
-                        child=ctx.new_page(); attempted=False
+                        child=page if CLOUD else ctx.new_page(); attempted=False
                         try:
                             r['_note']=note_for(p,m,r); r['_level']=r['level']; r['_scores']=copy.deepcopy(r.get('custom_scores',{}).get(r['level'],m.get('profiles',state['profiles'])[r['level']])); fill(child,r,r['_scores'])
                             if action=='preview':
@@ -214,10 +228,25 @@ def worker():
                             if action=='run': m['progress'][key]='UNCERTAIN' if attempted else 'FAILED_BEFORE_SUBMIT'; persist()
                             logs.append(str(e)); break
                         finally:
-                            if action!='preview' or CLOUD: child.close()
+                            if not CLOUD and action!='preview': child.close()
+                            if CLOUD and not child.is_closed():
+                                try: child.goto('about:blank')
+                                except Exception: pass
                             activity['done']+=1
-        except Exception as e: logs.append(str(e)); activity['message']='Error: '+str(e)
+        except Exception as e:
+            logs.append(str(e)); activity['message']='Error: '+str(e)
+            if CLOUD: logs.append('Resource diagnostics: '+json.dumps(resources()))
         finally:
+            if CLOUD and (action in ('collect','run','preview','disconnect') or (browser and not browser.is_connected()) or 'crash' in activity.get('message','').lower()):
+                for obj in (ctx,browser):
+                    try:
+                        if obj: obj.close()
+                    except Exception: pass
+                try:
+                    if pw: pw.stop()
+                except Exception: pass
+                pw=ctx=page=browser=None; connected=False; remote_image=None
+                logs.append('Browser resources released. Reconnect to restore saved session.')
             with lock:
                 busy=False; activity['phase']='Idle'
                 if db is not None and not storage_error and action in ('collect','run'):
@@ -252,7 +281,7 @@ def browser_image(kind:str='login'):
     data=remote_preview if kind=='preview' else remote_image
     return Response(data or b'',media_type='image/png',status_code=200 if data else 404)
 @app.get('/api/state')
-def get_state(): return {**state,'busy':busy,'connected':connected,'log':logs[-100:],'storage':storage_error or ('MongoDB Atlas' if db is not None else 'Local file'),'error':storage_error,'skills':SKILLS,'activity':activity,'default_notes':NOTES}
+def get_state(): return {**state,'busy':busy,'connected':connected,'log':logs[-100:],'storage':storage_error or ('MongoDB Atlas' if db is not None else 'Local file'),'error':storage_error,'skills':SKILLS,'activity':activity,'default_notes':NOTES,'resources':resources()}
 @app.get('/api/backup')
 def backup():
     with lock:
@@ -301,9 +330,24 @@ def command(action:str,d:dict):
                 if db is not None: db.settings.replace_one({'_id':'before_restore'},{'_id':'before_restore','state':recovery['state']},upsert=True)
                 else: (ROOT/'private_before_restore.json').write_text(json.dumps(recovery,ensure_ascii=False),encoding='utf8')
                 state.clear(); state.update(candidate); persist(); return {'ok':True}
-            if action=='connect' or (CLOUD and action in ('remote_click','remote_type','remote_key','remote_refresh','remote_save','remote_clear')): pass
+            if action in ('connect','disconnect') or (CLOUD and action in ('remote_click','remote_type','remote_key','remote_refresh','remote_save','remote_clear')): pass
             else:
                 p=d['period']; m=month(p)
+                if action=='resolve_report':
+                    url=d['url']; target=d['status']
+                    if target not in ('SUCCESS_MANUAL','PENDING') or d.get('confirmed') is not True: raise ValueError('Explicit review confirmation required')
+                    row=next((r for r in m['rows'] if r['feedback_url']==url),None)
+                    old=m['progress'].get(url)
+                    if not row or old not in ('UNCERTAIN','IN_FLIGHT'): raise ValueError('Only uncertain reports can be resolved')
+                    previous=copy.deepcopy(row)
+                    row.setdefault('review_history',[]).append({'from':old,'to':target,'at':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),'method':'manual review'})
+                    m['progress'][url]=target
+                    try: persist()
+                    except Exception:
+                        row.clear(); row.update(previous); m['progress'][url]=old
+                        raise
+                    logs.append('Manual report review: '+row['student_name']+' -> '+target)
+                    return {'ok':True}
                 if action=='profiles':
                     values=d['profiles']; expected={norm(x) for x in SKILLS}
                     if set(values)!=set(KEYS) or any(set(v)!=expected or any(type(n) is not int or not 1<=n<=5 for n in v.values()) for v in values.values()): raise ValueError('Invalid profiles')
