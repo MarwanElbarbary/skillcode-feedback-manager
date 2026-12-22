@@ -1,0 +1,21 @@
+const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const s=fs.readFileSync(__dirname+'/login.html','utf8');
+const code=s.match(/<script>([\s\S]*?)<\/script>/)[1];
+const ids={};
+for(const id of ['status','label','message','controls','open','release','verify','text','image','error'])ids[id]={disabled:false,textContent:'',style:{}};
+const requests=[];
+const current={busy:true,configured:true,can_cancel_login:true,browser:{status:'queued',message:'Browser in use',image_available:false}};
+const box=vm.createContext({$:id=>ids[id],current,pending:false,finishing:false,sessionLost:false,document:{querySelectorAll:()=>[]},clearFrame:()=>{},frame:()=>{},api:async(a,d)=>requests.push(a),poll:async()=>{},console});
+vm.runInContext(code.slice(code.indexOf('function render()'),code.indexOf('function finishWorkspace')),box);
+vm.runInContext(code.slice(code.indexOf('async function act('),code.indexOf('function clickFrame')),box);
+vm.runInContext('render()',box);
+assert.equal(ids.release.disabled,false);
+assert.equal(ids.release.textContent,'Cancel request');
+assert.equal(ids.open.disabled,true);
+(async()=>{
+ await vm.runInContext("act('disconnect')",box);
+ assert.deepEqual(requests,['login/disconnect']);
+ current.can_cancel_login=false;current.browser.status='cancelling';vm.runInContext('render()',box);assert.equal(ids.release.disabled,true);
+ current.busy=false;current.browser.status='unavailable';vm.runInContext('render()',box);assert.equal(ids.open.disabled,false);
+ console.log('Login queue cancel and retry UI passed');
+})().catch(e=>{console.error(e);process.exit(1)});

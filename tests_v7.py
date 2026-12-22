@@ -88,8 +88,9 @@ class MockDriver:
 
 class V7Tests(unittest.TestCase):
     def setUp(self):
-        app.store=TestStore();app.verifier=FakeBrowserVerifier();app.storage_error=""
+        app.store=TestStore();app.verifier=FakeBrowserVerifier();app.storage_error="";app.gate=runtime.BrowserGate(1)
         app.bot.sync_playwright=MockDriver
+        with app.registry:app.attempts.clear()
         self.clients=[]
     def tearDown(self):
         for r in list(app.sessions.values()):app.retire(r)
@@ -114,7 +115,7 @@ class V7Tests(unittest.TestCase):
     def finish(self,c,state):
         reply=c.post("/api/login/finish",data={"token":c.headers["x-token"],"nonce":state["finish_nonce"]})
         self.assertEqual(reply.status_code,200,reply.text)
-        self.assertIn("SkillCode Feedback V8",reply.text)
+        self.assertIn("SkillCode Feedback V8.1",reply.text)
         match=re.search(r"const token='([^']+)'",reply.text)
         self.assertIsNotNone(match)
         c.headers["x-token"]=match[1]
@@ -245,6 +246,87 @@ class V7Tests(unittest.TestCase):
         self.assertEqual(b.get("/api/browser-image").content,b"frame-blank")
         self.assertEqual(a.get("/api/browser-image").status_code,404)
 
+    def test_cancel_login_wait_without_interrupting_holder(self):
+        a,b=self.client(),self.client()
+        a.post("/api/login/connect",json={});self.wait(a,"login")
+        a.post("/api/login/remote_type",json={"text":"owner"});self.wait(a,"login")
+        self.assertEqual(b.post("/api/login/connect",json={}).status_code,200)
+        s=b.get("/api/login/state").json()
+        self.assertTrue(s["busy"]);self.assertTrue(s["can_cancel_login"])
+        self.assertEqual(b.post("/api/login/disconnect",json={}).status_code,200)
+        self.wait(b,"closed")
+        self.assertIn(b"owner",a.get("/api/browser-image").content)
+        self.assertEqual(b.get("/api/browser-image").status_code,404)
+        self.assertEqual(b.post("/api/login/connect",json={}).status_code,200)
+        a.post("/api/login/disconnect",json={});self.wait(a,"closed");self.wait(b,"login")
+        self.assertEqual(b.get("/api/browser-image").content,b"frame-blank")
+
+    def test_bounded_wait_and_retry(self):
+        a,b=self.client(),self.client()
+        a.post("/api/login/connect",json={});self.wait(a,"login")
+        with patch.object(runtime,"LOGIN_QUEUE_TIMEOUT",.12):
+            self.assertEqual(b.post("/api/login/connect",json={}).status_code,200)
+            s=self.wait(b,"unavailable")
+        self.assertFalse(s["busy"]);self.assertFalse(s["can_cancel_login"])
+        self.assertIn("No login was started",s["browser"]["message"])
+        self.assertEqual(b.get("/api/browser-image").status_code,404)
+        self.assertEqual(len(app.gate.waiters),0)
+        a.post("/api/login/disconnect",json={});self.wait(a,"closed")
+        b.post("/api/login/connect",json={});self.wait(b,"login")
+
+    def test_abandoned_waiter_does_not_take_browser(self):
+        a,b=self.client(),self.client()
+        a.post("/api/login/connect",json={});self.wait(a,"login")
+        b.post("/api/login/connect",json={})
+        r=app.sessions[b.cookies.get(app.COOKIE)]
+        end=time.time()+2
+        while time.time()<end and r not in app.gate.waiters:time.sleep(.02)
+        self.assertIn(r,app.gate.waiters)
+        r.last_seen=time.time()-runtime.PREAUTH_CLIENT_IDLE-2
+        end=time.time()+2
+        while time.time()<end and r.busy:time.sleep(.02)
+        self.assertFalse(r.busy);self.assertNotIn(r,app.gate.waiters)
+        self.assertNotIn(r,app.gate.holders)
+        self.assertIn("inactive",r.browser_message)
+        self.assertEqual(a.get("/api/browser-image").content,b"frame-blank")
+
+    def test_abandoned_open_login_releases_slot(self):
+        a,b=self.client(),self.client()
+        a.post("/api/login/connect",json={});self.wait(a,"login")
+        r=app.sessions[a.cookies.get(app.COOKIE)]
+        r.last_seen=time.time()-runtime.PREAUTH_CLIENT_IDLE-2
+        b.post("/api/login/connect",json={});self.wait(b,"login")
+        self.assertNotIn(r,app.gate.holders)
+        self.assertEqual(b.get("/api/browser-image").content,b"frame-blank")
+
+    def test_cancel_during_browser_opening(self):
+        c=self.client();begin=threading.Event();unblock=threading.Event()
+        original=MockDriver.launch
+        def slow_launch(self,*args,**kwargs):
+            begin.set();assert unblock.wait(3);return original(self,*args,**kwargs)
+        with patch.object(MockDriver,"launch",slow_launch):
+            c.post("/api/login/connect",json={});self.assertTrue(begin.wait(2))
+            self.assertTrue(c.get("/api/login/state").json()["can_cancel_login"])
+            self.assertEqual(c.post("/api/login/disconnect",json={}).status_code,200)
+            unblock.set();self.wait(c,"closed")
+        r=app.sessions[c.cookies.get(app.COOKIE)]
+        self.assertNotIn(r,app.gate.holders)
+        self.assertEqual(c.get("/api/browser-image").status_code,404)
+
+    def test_two_slots_keep_login_images_separate(self):
+        app.gate=runtime.BrowserGate(2)
+        a,b,c=self.client(),self.client(),self.client()
+        a.post("/api/login/connect",json={});self.wait(a,"login")
+        b.post("/api/login/connect",json={});self.wait(b,"login")
+        a.post("/api/login/remote_type",json={"text":"owner"});self.wait(a,"login")
+        b.post("/api/login/remote_type",json={"text":"other"});self.wait(b,"login")
+        self.assertEqual(a.get("/api/browser-image").content,b"frame-owner")
+        self.assertEqual(b.get("/api/browser-image").content,b"frame-other")
+        c.post("/api/login/connect",json={})
+        self.assertTrue(c.get("/api/login/state").json()["can_cancel_login"])
+        self.assertEqual(c.post("/api/login/disconnect",json={}).status_code,200);self.wait(c,"closed")
+        self.assertEqual(len(app.gate.holders),2)
+
     def state_until(self,c,predicate):
         for _ in range(400):
             result=c.get("/api/state");self.assertEqual(result.status_code,200,result.text)
@@ -271,7 +353,7 @@ class V7Tests(unittest.TestCase):
             self.assertEqual(state["job"]["action"],"collect")
             self.assertTrue(state["job"]["can_control"])
             # F5 reuses the same signed-in session and shows job flags.
-            self.assertIn("SkillCode Feedback V8",c.get("/").text)
+            self.assertIn("SkillCode Feedback V8.1",c.get("/").text)
             self.assertTrue(c.get("/api/state").json()["job"]["paused"])
             self.assertFalse(next_student.is_set())
             self.assertEqual(c.post("/api/resume",json={}).status_code,200)
@@ -285,7 +367,7 @@ class V7Tests(unittest.TestCase):
     def test_stop_queued_operation(self):
         c=self.client();self.login(c,"owner")
         blocker=object()
-        with app.gate.cv:app.gate.holder=blocker
+        with app.gate.cv:app.gate.holders.add(blocker)
         calls=[]
         try:
             with patch.object(app.bot,"collect_class_students",lambda *a,**k:calls.append(True)):

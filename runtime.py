@@ -12,26 +12,49 @@ PROTECTED=CONFIRMED|{"IN_FLIGHT","UNCERTAIN"}
 JOB_ACTIONS={"collect","preview","run"}
 LOGIN_ACTIONS={"connect","remote_clear","remote_click","remote_type","remote_key","remote_refresh","remote_scroll","remote_save","disconnect"}
 
+# A browser launched for an abandoned login must not occupy a slot indefinitely.
+LOGIN_QUEUE_TIMEOUT=30.0
+PREAUTH_CLIENT_IDLE=45.0
+LOGIN_CANCEL_ACTIONS={"connect","remote_clear"}
+
+class LoginWaitEnded(Exception):
+    def __init__(self,message,status="closed"):
+        super().__init__(message);self.status=status
+
 class BrowserGate:
-    def __init__(self):
-        self.cv=threading.Condition();self.waiters=[];self.holder=None
-    def acquire(self,r):
+    def __init__(self,slots=1):
+        # One slot is the conservative default for Render's 512 MB service.
+        # A larger instance can explicitly opt into concurrent isolated browsers.
+        self.slots=max(1,min(4,int(slots)))
+        self.cv=threading.Condition();self.waiters=[];self.holders=set()
+    def acquire(self,r,login=False):
+        started=time.monotonic()
         with self.cv:
             self.waiters.append(r)
             try:
-                while self.holder is not None or self.waiters[0] is not r:
-                    if r.closed or r.stop_event.is_set(): raise ValueError("Queued job cancelled")
-                    r.set_browser("queued",f"Waiting for browser. Queue position: {self.waiters.index(r)+1}",clear=True)
-                    self.cv.wait(1)
-                if r.closed or r.stop_event.is_set(): raise ValueError("Queued job cancelled")
-                self.holder=r
+                while True:
+                    if login:
+                        r.login_checkpoint()
+                        remaining=LOGIN_QUEUE_TIMEOUT-(time.monotonic()-started)
+                        if remaining<=0:
+                            raise LoginWaitEnded("All browser slots are busy. No login was started. Try again when another operation finishes.","unavailable")
+                    elif r.closed or r.stop_event.is_set():
+                        raise ValueError("Queued job cancelled")
+                    if len(self.holders)<self.slots and self.waiters[0] is r:
+                        self.holders.add(r);return
+                    if login:
+                        r.set_browser("queued",f"Browser in use. Retrying for up to {max(1,math.ceil(remaining))} seconds. You can cancel.",clear=True)
+                    else:
+                        r.set_browser("queued",f"Waiting for browser. Queue position: {self.waiters.index(r)+1}",clear=True)
+                    self.cv.wait(.4)
             finally:
                 self.waiters.remove(r);self.cv.notify_all()
     def release(self,r):
         with self.cv:
-            if self.holder is r:self.holder=None
+            self.holders.discard(r)
             self.cv.notify_all()
     def position(self,r):
+        # Lock-free read; callers may already hold the runtime lock.
         waiting=list(self.waiters)
         return waiting.index(r)+1 if r in waiting else 0
 
@@ -40,7 +63,7 @@ class Runtime:
         self.store=store;self.verifier=verifier;self.gate=gate
         self.sid=secrets.token_urlsafe(32);self.token=secrets.token_urlsafe(32);self.lease=secrets.token_urlsafe(24)
         self.lock=threading.RLock();self.jobs=queue.Queue();self.stop_event=threading.Event();self.pause_event=threading.Event()
-        self.finish_nonce=None;self.dashboard_seen=False;self.initial_projection_pending=False;self.closed=False;self.authenticated=False;self.verified=False;self.user=None;self.uid=None;self.connected=False;self.busy=False;self.job_action=None;self.paused=False
+        self.finish_nonce=None;self.dashboard_seen=False;self.initial_projection_pending=False;self.closed=False;self.authenticated=False;self.verified=False;self.user=None;self.uid=None;self.connected=False;self.busy=False;self.job_action=None;self.login_action=None;self.paused=False
         self.state={"months":{},"profiles":copy.deepcopy(profiles)}
         self.published_state=copy.deepcopy(self.state)
         self.logs=[];self.storage_error="";self.activity={"phase":"Idle","message":"Ready","period":"","rows":[],"done":0,"total":0}
@@ -49,6 +72,8 @@ class Runtime:
         self.thread=threading.Thread(target=self.worker,daemon=True);self.thread.start()
     def set_browser(self,status,message,clear=False):
         with self.lock:
+            if self.login_action in LOGIN_CANCEL_ACTIONS and self.stop_event.is_set() and status in ("queued","opening","login"):
+                return
             self.browser_status=status;self.browser_message=message
             if clear:self.remote_image=None;self.browser_revision+=1
     def update_frame(self,page):
@@ -72,7 +97,7 @@ class Runtime:
     def browser_state(self):
         return {"cloud":True,"status":self.browser_status,"message":self.browser_message,"image_revision":self.browser_revision,"image_available":self.remote_image is not None,"preview_revision":self.preview_revision,"preview_available":self.remote_preview is not None}
     def login_state(self):
-        with self.lock:return {"busy":self.busy,"browser":self.browser_state(),"verified":self.verified,"queue_position":self.gate.position(self),"configured":self.verifier.configured}
+        with self.lock:return {"busy":self.busy,"browser":self.browser_state(),"verified":self.verified,"queue_position":self.gate.position(self),"configured":self.verifier.configured,"can_cancel_login":self.busy and self.login_action in LOGIN_CANCEL_ACTIONS and not self.stop_event.is_set()}
     def backup(self):
         with self.lock:
             if self.busy: raise HTTPException(409,"Wait until operation finishes")
@@ -91,12 +116,28 @@ class Runtime:
     def enqueue_login(self,action,data):
         with self.lock:
             if self.closed or self.uid or self.verified: raise HTTPException(403,"Start a new session")
-            if self.busy:raise HTTPException(409,"Browser operation in progress")
             if action not in LOGIN_ACTIONS:raise HTTPException(404)
+            if self.busy:
+                # Cancel out-of-band: putting disconnect behind a blocked
+                # connect action in the same worker queue cannot stop it.
+                if action=="disconnect" and self.login_action in LOGIN_CANCEL_ACTIONS:
+                    self.stop_event.set()
+                    self.set_browser("cancelling","Cancelling your login request…",clear=True)
+                    return
+                raise HTTPException(409,"Browser operation in progress")
             if action=="connect" and not self.verifier.configured:raise HTTPException(503,"Identity verification configuration is incomplete")
             if action not in ("connect","remote_clear","disconnect") and self.browser_status!="login":raise HTTPException(409,"Open login first")
-            if action in ("connect","remote_clear"):self.stop_event.clear();self.set_browser("queued","Waiting for the browser",clear=True)
+            if action in LOGIN_CANCEL_ACTIONS:
+                self.stop_event.clear()
+                self.set_browser("queued","Requesting an available browser…",clear=True)
+            self.login_action=action
             self.busy=True;self.jobs.put((action,data))
+    def login_checkpoint(self):
+        """Only pre-authentication browser work is subject to client presence."""
+        if self.closed or self.stop_event.is_set():
+            raise LoginWaitEnded("Login request cancelled. Open SkillCode login when ready.")
+        if time.time()-self.last_seen>PREAUTH_CLIENT_IDLE:
+            raise LoginWaitEnded("Login page was inactive. Open SkillCode login again.")
     def checkpoint(self, message=None):
         """Cooperative pause/stop before browser operations; never interrupt a write."""
         if self.closed or self.stop_event.is_set():
@@ -132,16 +173,19 @@ class Runtime:
             self.gate.release(self)
         def launch(snapshot=None):
             nonlocal pw,ctx,page,browser
-            self.gate.acquire(self)
+            self.gate.acquire(self,login=snapshot is None)
             if snapshot:self.checkpoint()
+            else:self.login_checkpoint()
             self.set_browser("opening" if not snapshot else "working","Opening isolated browser…")
             pw=bot.sync_playwright().start()
             browser=pw.chromium.launch(headless=True,args=["--disable-dev-shm-usage","--disable-gpu","--renderer-process-limit=1","--disable-background-networking"])
+            if snapshot is None:self.login_checkpoint()
             ctx=browser.new_context(viewport={"width":1000,"height":750},service_workers="block",**({"storage_state":snapshot["storage"]} if snapshot else {}))
             ctx.route("**/*",self.verifier.allow)
             if snapshot and snapshot.get("tab"):
                 ctx.add_init_script("if(location.origin==="+json.dumps(bot.BASE)+"){const values="+json.dumps(snapshot["tab"])+";for(const [k,v] of Object.entries(values)){if(sessionStorage.getItem(k)===null)sessionStorage.setItem(k,v)}}")
             page=ctx.new_page();page.set_default_timeout(12000);page.set_default_navigation_timeout(35000)
+            if snapshot is None:self.login_checkpoint()
         def snapshot():
             # Cookie/localStorage capture is sufficient for cookie-backed
             # authentication; IndexedDB is optional. Verify the account again
@@ -169,8 +213,8 @@ class Runtime:
                         finally:
                             with self.lock:self.busy=False
                     if page and self.browser_status=="login":
-                        if time.monotonic()-login_touch>180:
-                            release();self.set_browser("closed","Login browser timed out. Open a fresh login.",clear=True)
+                        if time.time()-self.last_seen>PREAUTH_CLIENT_IDLE or time.monotonic()-login_touch>180:
+                            release();self.set_browser("closed","Unused login browser released. Open a fresh login.",clear=True)
                         elif not self.busy:
                             try:self.update_frame(page)
                             except Exception:pass
@@ -180,10 +224,17 @@ class Runtime:
                 try:
                     if action in ("connect","remote_clear"):
                         session=None;release();launch()
+                        self.login_checkpoint()
                         self.verifier.test_anonymous(ctx)
+                        self.login_checkpoint()
                         page.goto(bot.BASE,wait_until="domcontentloaded",timeout=35000)
+                        self.login_checkpoint()
                         self.update_frame(page);login_touch=time.monotonic()
-                        self.set_browser("login","Sign in on SkillCode, then verify account.")
+                        self.login_checkpoint()
+                        # Finish atomically with respect to the cancel button.
+                        with self.lock:
+                            self.login_checkpoint()
+                            self.set_browser("login","Sign in on SkillCode, then verify account.")
                     elif action=="disconnect":
                         session=None;release();self.set_browser("closed","Login browser released",clear=True)
                     elif action in LOGIN_ACTIONS:
@@ -227,8 +278,8 @@ class Runtime:
                             # The authoritative workspace has already been opened.
                             with self.lock:self.connected=True;self.verified=True;self.initial_projection_pending=True
                             self.set_browser("ready","Account verified. Your private workspace is ready.",clear=True)
-                            print("[V7.3] login verified; workspace opened",flush=True)
-                        if page and action!="remote_save":
+                            print("[V8.1] login verified; workspace opened",flush=True)
+                        if page and action not in ("remote_save","connect","remote_clear"):
                             page.wait_for_timeout(350);self.update_frame(page)
                     else:
                         self.checkpoint()
@@ -241,13 +292,19 @@ class Runtime:
                         self.checkpoint()
                         self.execute(action,d,page,authorize_job)
                         session=snapshot()
+                except LoginWaitEnded as e:
+                    session=None;release()
+                    self.set_browser(e.status,str(e),clear=True)
                 except Exception as e:
-                    if action in LOGIN_ACTIONS:
+                    if action in LOGIN_CANCEL_ACTIONS and self.stop_event.is_set():
+                        session=None;release()
+                        self.set_browser("closed","Login request cancelled. Open SkillCode login when ready.",clear=True)
+                    elif action in LOGIN_ACTIONS:
                         # Report only stage and exception class/number; never
                         # log exception repr, credentials, response body or PII.
                         code=getattr(e,"code",None)
                         diagnostic=f"{stage}/{type(e).__name__}"+(f"/{code}" if type(code) is int else "")
-                        print(f"[V7.3] login failure {diagnostic}",flush=True)
+                        print(f"[V8.1] login failure {diagnostic}",flush=True)
                         if isinstance(e,(IdentityError,WorkspaceError)):msg=str(e)+f" [{diagnostic}]"
                         elif action!="remote_save" and isinstance(e,ValueError):msg="Invalid browser action."
                         else:
@@ -278,7 +335,17 @@ class Runtime:
                         self.set_browser("ready" if self.connected else "closed","Current SkillCode login ready." if self.connected else "Sign out and sign in again.",clear=True)
                         try:self.sync_collections()
                         except Exception:self.logs.append("Projection sync failed; primary workspace retained")
-                    with self.lock:self.busy=False;self.job_action=None;self.paused=False;self.pause_event.clear();self.stop_event.clear();self.activity["phase"]="Idle"
+                    # Cancellation can race with the final screenshot or status
+                    # update. Never leave a browser open after accepting cancel.
+                    with self.lock:
+                        cancelled=action in LOGIN_CANCEL_ACTIONS and self.stop_event.is_set()
+                        if not cancelled:
+                            self.busy=False;self.login_action=None;self.job_action=None;self.paused=False;self.pause_event.clear();self.stop_event.clear();self.activity["phase"]="Idle"
+                    if cancelled:
+                        session=None;release()
+                        with self.lock:
+                            self.set_browser("closed","Login request cancelled. Open SkillCode login when ready.",clear=True)
+                            self.busy=False;self.login_action=None;self.job_action=None;self.paused=False;self.pause_event.clear();self.stop_event.clear();self.activity["phase"]="Idle"
         finally:
             release();session=None;self.connected=False
             if self.uid:

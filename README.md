@@ -1,6 +1,6 @@
-# SkillCode Feedback Manager V8 — interface refresh
+# SkillCode Feedback Manager V8.1 — cancellable login
 
-Existing V7.3 deployment: see UPDATE_V8.md. V8 changes the interface only; its backend, browser automation, identity checks, deployment files, and MongoDB behavior are unchanged from V7.3. Keep all existing environment settings and the same MongoDB database.
+Existing V8 deployment: see UPDATE_V8_1.md. V8.1 preserves the modern interface, identity checks and data schema, and improves browser admission, cancellation and stale login cleanup. Keep existing environment settings and MongoDB database.
 Multi-instructor feedback workspace. Existing SkillCode accounts only: no second dashboard password or self-selected account identity.
 
 ## Features
