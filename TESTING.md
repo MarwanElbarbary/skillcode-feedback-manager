@@ -19,3 +19,8 @@ All 12 offline tests passed (6 FastAPI integration tests, 1 storage test, 5 iden
 
 ## V7.3
 Passed 16 offline Python tests (10 FastAPI integration, 1 storage, 5 identity), plus a Node test of the dashboard control state and per-student action availability. New integration coverage: collection pause/resume/stop, refresh during paused collection, safe cancellation while queued, manual confirmation and reset, rejection of confirmed or empty retry selections, evaluation of exactly one eligible student, preservation of a submission completed during stop, and no next student after stop. Python and JS syntax checked. Tests use fake browser and database; actual Render and SkillCode runtime remain unverified.
+
+## V8 interface refresh
+All 16 offline Python regression tests and the Node dashboard control / per-student action test passed on V8. HTML structural checks confirmed 64 unique dashboard IDs and 12 unique login IDs; every prior ID and inline click, input, change and keydown handler remains present. All static JavaScript element references resolve. Python backends, automation, identity, storage, Dockerfile, requirements, environment example and Render configuration are byte-for-byte identical to V7.3. Both scripts passed Node syntax checks.
+
+A real browser visual check was attempted but the installed Chromium launcher has no underlying Chromium binary. Desktop/mobile rendering and actual SkillCode/Render operation therefore require a live authorized check. No production data, credentials or real feedback submissions were used during tests.

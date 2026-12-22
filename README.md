@@ -1,6 +1,6 @@
-# SkillCode Feedback Manager V7.3
+# SkillCode Feedback Manager V8 — interface refresh
 
-Existing V7, V7.1 or V7.2 deployment: see UPDATE_V7_3.md for safe live controls and individual report management. Keep all existing environment settings and the same MongoDB database.
+Existing V7.3 deployment: see UPDATE_V8.md. V8 changes the interface only; its backend, browser automation, identity checks, deployment files, and MongoDB behavior are unchanged from V7.3. Keep all existing environment settings and the same MongoDB database.
 Multi-instructor feedback workspace. Existing SkillCode accounts only: no second dashboard password or self-selected account identity.
 
 ## Features

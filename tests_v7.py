@@ -114,7 +114,7 @@ class V7Tests(unittest.TestCase):
     def finish(self,c,state):
         reply=c.post("/api/login/finish",data={"token":c.headers["x-token"],"nonce":state["finish_nonce"]})
         self.assertEqual(reply.status_code,200,reply.text)
-        self.assertIn("SkillCode Feedback V7.3",reply.text)
+        self.assertIn("SkillCode Feedback V8",reply.text)
         match=re.search(r"const token='([^']+)'",reply.text)
         self.assertIsNotNone(match)
         c.headers["x-token"]=match[1]
@@ -271,7 +271,7 @@ class V7Tests(unittest.TestCase):
             self.assertEqual(state["job"]["action"],"collect")
             self.assertTrue(state["job"]["can_control"])
             # F5 reuses the same signed-in session and shows job flags.
-            self.assertIn("SkillCode Feedback V7.3",c.get("/").text)
+            self.assertIn("SkillCode Feedback V8",c.get("/").text)
             self.assertTrue(c.get("/api/state").json()["job"]["paused"])
             self.assertFalse(next_student.is_set())
             self.assertEqual(c.post("/api/resume",json={}).status_code,200)
