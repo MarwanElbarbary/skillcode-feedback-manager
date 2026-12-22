@@ -1,13 +1,34 @@
-# SkillCode Feedback V2
-Local Windows web application. Not a Cloudflare deployment. Use Python 3.11+ with supported dependencies.
-1. Extract into a new folder. Run INSTALL.bat. Copy .env.example to .env and set MONGODB_URI and MONGODB_DB. Never share credentials.
-2. Run START.bat; wait for Uvicorn, then open http://127.0.0.1:8000.
-3. Select November 2026 and import roster.csv from your original November ZIP. Imported history is roster only, not verified submission history. Select December and collect using new report links, after logging in via Firefox.
-4. Review all levels and the fixed skill profiles. Expand monthly notes to edit the four defaults per level. Save, then preview. Close preview without manually submitting. Start evaluation only after checking the current month and profiles.
-5. History selector opens stored months. CSV and summary export saved data. Uncertain and in-flight submissions are blocked from automatic retry; verify them on SkillCode manually. Existing Mongo workspace is copied to a separate workspace_v2 on first save, not overwritten. Local mode uses private_state_v2.json. No credentials or student data are bundled.
-Limitations: live login, actual skill labels, and API confirmation have not been tested against SkillCode. The script stops on unknown skills or identity mismatch. API confirmation uses the original endpoint; redirect alone is not treated as proof. No automatic retrieval of reports already on the website; history is collected/imported data. Notes are starter templates, not newly generated monthly. Do not deploy this local-only server publicly.
+# SkillCode Feedback Manager V7
+Multi-instructor feedback workspace. Existing SkillCode accounts only: no second dashboard password or self-selected account identity.
 
-V3: Live activity and per-student discovery, default Normal for new students, explicit reuse of levels from an earlier month, search and bulk Normal. Existing MongoDB workspace_v2 is retained. Live discovery is provisional until collection succeeds. Local-only; no live SkillCode test performed. Copy .env from V2, and if using local storage copy private_state_v2.json. Do not run both versions simultaneously.
+## Features
+- Fresh private Chromium login and versioned live screenshots.
+- Server-side verification of the authenticated SkillCode instructor's ID through a configured, read-only, first-party current-account endpoint.
+- One private workspace per verified instructor. Separate scoped collections and backup ownership checks.
+- Owner-only migration of existing V6 data. Original documents stay unchanged.
+- Admin approval and suspension of verified instructor accounts (no reading or impersonating other instructors' workspaces).
+- Global one-browser queue; per-instructor process-memory browser state, live progress, pause/stop, release after each operation.
+- Monthly feedback, bulk level assignment, customized skill profiles, notes, automatic saved drafts/levels, CSV exports, backup/restore, manual uncertainty review.
+- Cross-account report reservation by hashed report path prevents automatic duplicate submission; review uncertain states manually.
 
-## V5 update
-Copy your existing .env into this folder and stop V4 before starting V5. Keep a copy of the old project. The workspace_v2 document remains authoritative; pre_v5_backup is created once, and separate collections are synchronized projections. Existing projection records are not deleted automatically. Use a dedicated database. Do not edit projections directly. Backup JSON contains private student data; keep it secure. Restore merges protected report records and keeps a local pre-restore snapshot. Historical CSV imports do not prove submission. Smart Notes uses local templates, not an AI API. Live SkillCode and Atlas integration have not been tested in this environment.
+## Read before deploying
+**The identity integration must be configured before V7 login can work.** The screenshot established the official API origin and names `loggedInInfo` and `teacher`, not their exact full URLs, JSON ID fields or the actual owner's account ID. Do not guess them. See CLOUD_DEPLOY.md. Login intentionally refuses to proceed without these inputs. V7 is a deployment candidate, not a live-verified SkillCode integration.
+
+The owner identifier must be an immutable, globally unique instructor/account ID from the protected current-user response, never a display name, profile URL, request input, or guessed ID. If a general endpoint also serves student or parent accounts, configure a verified teacher role path/value or use a teacher-only current-account endpoint.
+
+## Local dev
+Python 3.12 recommended, MongoDB required. Configure .env using .env.example, set CLOUD_MODE=0, then run:
+```
+python -m pip install -r requirements.txt
+python -m playwright install chromium
+python -m uvicorn app:app --host 127.0.0.1 --port 8000 --workers 1
+```
+Open http://127.0.0.1:8000. Production must use HTTPS and a single web worker/instance. Do not run V6 concurrently on the same database.
+
+## Offline tests
+```
+python -m pip install httpx
+python tests_v7.py
+python tests_storage.py
+```
+These tests use fake browser and database objects; no actual account credentials or student records. See TESTING.md.

@@ -1,6 +1,5 @@
 fastapi
 uvicorn
-playwright
+playwright>=1.51,<2
 pymongo[srv]
 python-dotenv
-cryptography

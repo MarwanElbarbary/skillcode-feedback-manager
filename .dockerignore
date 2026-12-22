@@ -1,6 +1,11 @@
 *
 !requirements.txt
 !app.py
+!runtime.py
+!identity.py
+!storage.py
+!feedback.py
 !skillcode_bot.py
 !index.html
+!login.html
 !Dockerfile

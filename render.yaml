@@ -11,9 +11,9 @@ services:
         sync: false
       - key: MONGODB_DB
         value: skillcode
-      - key: APP_USER
-        value: admin
-      - key: APP_PASSWORD
-        generateValue: true
-      - key: SESSION_KEY
+      - key: SKILLCODE_IDENTITY_URL
+        sync: false
+      - key: SKILLCODE_ID_PATH
+        sync: false
+      - key: SKILLCODE_OWNER_ID
         sync: false

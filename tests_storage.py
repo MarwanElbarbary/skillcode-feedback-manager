@@ -1,0 +1,82 @@
+"""Exercise real MongoStore migration/query code against a small in-memory Mongo-shaped fake."""
+import copy,sys,types,unittest
+from storage import MongoStore,principal_id
+from feedback import profiles,NOTES
+
+def matches(doc,flt):
+    for k,v in flt.items():
+        if k=="$or":
+            if not any(matches(doc,x) for x in v):return False
+        elif isinstance(v,dict):
+            for op,a in v.items():
+                if op=="$exists" and (k in doc)!=a:return False
+                if op=="$lte" and (k not in doc or doc[k]>a):return False
+                if op=="$gt" and (k not in doc or doc[k]<=a):return False
+                if op=="$nin" and doc.get(k) in a:return False
+        elif doc.get(k)!=v:return False
+    return True
+class DuplicateKeyError(Exception):pass
+class Result:
+    def __init__(self,n):self.matched_count=n
+class Collection:
+    def __init__(self):self.docs={}
+    def find_one(self,query,*a):
+        return next((copy.deepcopy(x) for x in self.docs.values() if matches(x,query)),None)
+    def insert_one(self,d):
+        if d["_id"] in self.docs:raise DuplicateKeyError()
+        self.docs[d["_id"]]=copy.deepcopy(d)
+    def update_one(self,q,u,upsert=False):
+        found=self.find_one(q)
+        if not found and not upsert:return Result(0)
+        if found:record=found
+        else:record={k:v for k,v in q.items() if not k.startswith("$") and not isinstance(v,dict)};record.update(copy.deepcopy(u.get("$setOnInsert",{})))
+        record.update(copy.deepcopy(u.get("$set",{})))
+        for k in u.get("$unset",{}):record.pop(k,None)
+        self.docs[record["_id"]]=record
+        return Result(int(found is not None))
+    def find_one_and_update(self,q,u,**k):
+        old=self.find_one(q)
+        if not old:return None
+        self.update_one(q,u);return self.find_one({"_id":old["_id"]})
+    def delete_one(self,q):
+        d=self.find_one(q)
+        if d:self.docs.pop(d["_id"])
+class DB:
+    def __init__(self):self.cols={}
+    def __getattr__(self,key):return self.cols.setdefault(key,Collection())
+    __getitem__=__getattr__
+
+class TestMigration(unittest.TestCase):
+    def test_actual_storage_owner_migration_and_lease(self):
+        # No dependency on installed PyMongo, but the actual MongoStore
+        # methods receive/emit the same filter and update shapes.
+        fake=types.ModuleType("pymongo");fake.ReturnDocument=types.SimpleNamespace(AFTER=True)
+        errors=types.ModuleType("pymongo.errors");errors.DuplicateKeyError=DuplicateKeyError
+        old_modules={k:sys.modules.get(k) for k in ("pymongo","pymongo.errors")}
+        sys.modules["pymongo"]=fake;sys.modules["pymongo.errors"]=errors
+        try:
+            st=MongoStore.__new__(MongoStore);st.db=DB();st.owner=principal_id("owner")
+            u=st.register({"id":"owner","name":"Owner"})["_id"];v=st.register({"id":"other","name":"Other"})["_id"]
+            url="https://system.skill-code.com/classes/1/reports/2/student/3/add"
+            defaults={"months":{},"profiles":copy.deepcopy(profiles)}
+            old={"months":{"2026-11":{"rows":[{"student_name":"Old","class_name":"Class","feedback_url":url,"level":"normal"}],"progress":{url:"SUCCESS"},"notes":NOTES,"classes":[]}},"profiles":profiles}
+            st.db.settings.insert_one({"_id":"workspace_v2","state":old})
+            actual=st.acquire(u,"lease-A",defaults)
+            self.assertEqual(actual,old)
+            with self.assertRaises(RuntimeError):st.acquire(u,"other-lease",defaults)
+            with self.assertRaises(PermissionError):st.acquire(v,"lease-B",defaults)
+            st.set_status(v,"active")
+            self.assertEqual(st.acquire(v,"lease-B",defaults),defaults)
+            self.assertFalse(st.claim(v,url))
+            actual["months"]["2026-11"]["rows"][0]["level"]="excellent"
+            st.save(u,"lease-A",actual)
+            self.assertEqual(st.db.settings.find_one({"_id":"workspace_v2"})["state"],old)
+            self.assertEqual(st.db.v7_workspaces.find_one({"_id":v})["state"],defaults)
+            st.release(u,"lease-A")
+            with self.assertRaises(RuntimeError):st.save(u,"lease-A",actual)
+            self.assertEqual(st.acquire(u,"lease-C",defaults),actual)
+        finally:
+            for k,m in old_modules.items():
+                if m is None:sys.modules.pop(k,None)
+                else:sys.modules[k]=m
+if __name__=="__main__":unittest.main(verbosity=2)

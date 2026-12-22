@@ -1,0 +1,12 @@
+# V7 validation report
+
+Passed offline:
+- Python compile of all backend and automation modules.
+- JavaScript syntax check of login and dashboard pages.
+- FastAPI integration with mocked Chromium and storage: pre-authentication denial of workspace data; SkillCode-only server-verified account transition; pending approval and suspension; owner gets legacy history, other verified instructor starts empty; private writes and backups; cross-account backup restore denied; CSRF token rejected across sessions; manual uncertainty resolution and unchanged legacy snapshot; logout.
+- Two concurrent mock browsers: shared queue prevents simultaneous browser access, per-session screenshots are isolated, release clears images; second actor obtains a fresh context.
+- Two trainers' mocked collection jobs use their own verified browser snapshots and produce different scoped rosters.
+- Real MongoStore migration/lease/filter logic exercised against a small in-memory Mongo-shaped fake: migration is owner-only, copy preserves old snapshot, fresh other workspace, second lease blocked, expired lease cannot write, migration is not repeated, duplicate report claim blocked.
+- Identity verifier rejects an arbitrary API host and missing/invalid identifier types.
+
+Not tested against live SkillCode, real Chromium, a real Atlas cluster, a Docker build, or Render. The environment has no usable real Chromium executable or PyMongo installation. Browser and Mongo behavior were simulated. The exact real SkillCode current-account endpoint, stable ID field and configured owner's ID still require confirmation from DevTools. The deployment intentionally blocks login when these are absent. This is a candidate for an authorized controlled trial, not a production security audit.
