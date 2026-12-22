@@ -261,7 +261,12 @@ class Runtime:
                             user=self.store.register(identity)
                             if self.closed:raise IdentityError("Session closed")
                             if user["status"]!="active":
-                                release();self.set_browser("pending","This verified SkillCode account needs administrator approval. Sign in again after approval.",clear=True)
+                                release()
+                                message={
+                                    "removed":"This account has been removed by the administrator. Contact the administrator to request access.",
+                                    "suspended":"Access has been suspended by the administrator.",
+                                }.get(user["status"],"This verified SkillCode account needs administrator approval. Sign in again after approval.")
+                                self.set_browser("pending" if user["status"]=="pending" else "denied",message,clear=True)
                                 continue
                             # Capture the browser session before claiming a database
                             # lease, avoiding stale leases if Chromium fails.
@@ -278,7 +283,7 @@ class Runtime:
                             # The authoritative workspace has already been opened.
                             with self.lock:self.connected=True;self.verified=True;self.initial_projection_pending=True
                             self.set_browser("ready","Account verified. Your private workspace is ready.",clear=True)
-                            print("[V8.1] login verified; workspace opened",flush=True)
+                            print("[V8.2] login verified; workspace opened",flush=True)
                         if page and action not in ("remote_save","connect","remote_clear"):
                             page.wait_for_timeout(350);self.update_frame(page)
                     else:
@@ -304,7 +309,7 @@ class Runtime:
                         # log exception repr, credentials, response body or PII.
                         code=getattr(e,"code",None)
                         diagnostic=f"{stage}/{type(e).__name__}"+(f"/{code}" if type(code) is int else "")
-                        print(f"[V8.1] login failure {diagnostic}",flush=True)
+                        print(f"[V8.2] login failure {diagnostic}",flush=True)
                         if isinstance(e,(IdentityError,WorkspaceError)):msg=str(e)+f" [{diagnostic}]"
                         elif action!="remote_save" and isinstance(e,ValueError):msg="Invalid browser action."
                         else:

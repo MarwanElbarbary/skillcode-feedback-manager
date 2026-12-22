@@ -40,11 +40,26 @@ class MongoStore:
         return self.user(uid)
     def permitted(self,uid):
         return bool(self.db.v7_users.find_one({"_id":uid,"status":"active"},{"_id":1}))
-    def list_users(self):
-        return list(self.db.v7_users.find({},{"_id":1,"display_name":1,"provider_id":1,"status":1,"role":1}).sort("display_name",1))
+    def list_users(self,removed=False):
+        query={"status":"removed"} if removed else {"status":{"$ne":"removed"}}
+        return list(self.db.v7_users.find(query,{"_id":1,"display_name":1,"provider_id":1,"status":1,"role":1}).sort("display_name",1))
     def set_status(self,uid,status):
-        if uid==self.owner or status not in ("active","suspended"): raise ValueError("Invalid instructor status")
-        if not self.db.v7_users.update_one({"_id":uid},{"$set":{"status":status}}).matched_count: raise ValueError("Instructor not found")
+        # A removed account is a durable denial, not a deleted identity.
+        # Re-registration must never recreate a pending request or grant access.
+        transitions={
+            "active":["pending","suspended","active"],
+            "suspended":["pending","active","suspended"],
+            "removed":["pending","active","suspended","removed"],
+            "pending":["removed"],
+        }
+        if uid==self.owner or status not in transitions:
+            raise ValueError("Invalid instructor status")
+        values={"status":status,"status_changed_at":now()}
+        if status=="removed":values["removed_at"]=now()
+        result=self.db.v7_users.update_one(
+            {"_id":uid,"role":{"$ne":"admin"},"status":{"$in":transitions[status]}},
+            {"$set":values})
+        if not result.matched_count:raise ValueError("Account not found or status transition not allowed")
     def legacy_state(self,defaults):
         result=copy.deepcopy(defaults)
         saved=self.db.settings.find_one({"_id":"workspace_v2"})

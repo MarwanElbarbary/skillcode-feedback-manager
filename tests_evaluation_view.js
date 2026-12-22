@@ -1,0 +1,20 @@
+// Offline tests for the saved evaluation detail and cross-month matching.
+const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
+const html=fs.readFileSync(__dirname+'/index.html','utf8'),s=html.match(/<script>([\s\S]*)<\/script>/)[1];
+const context=vm.createContext({URL,keys:['excellent','normal','needs_improvement'],nk:s=>s.toLowerCase().replace(/[^a-z0-9]/g,''),console});
+vm.runInContext(s.slice(s.indexOf('const REPORT_RATINGS='),s.indexOf('let reportAnchor=')),context);
+const row={student_name:'Mock Student',class_name:'Class A',feedback_url:'https://system.skill-code.com/classes/1/reports/2/student/3/add',level:'normal',_level:'excellent',_note:'Recorded feedback',_scores:{questiona:4,questionb:5,questionc:0,questiond:'5',oldquestion:3}};
+const old={...row,student_name:' mock  student ',feedback_url:'https://system.skill-code.com/classes/1/reports/1/student/3/add'};
+const different={...old,student_name:'Different student'};
+const sameName={...old,feedback_url:'https://system.skill-code.com/classes/1/reports/1/student/4/add'};
+context.row=row;context.skills=['Question A','Question B','Question C','Question D','Question E'];context.months={'2026-12':{rows:[row],progress:{[row.feedback_url]:'SUCCESS'}},'2026-11':{rows:[old,sameName,different],progress:{[old.feedback_url]:'UNCERTAIN'}}};
+const entries=vm.runInContext('evaluationHistory(months,"2026-12",row)',context);
+assert.equal(entries.length,2);assert.equal(entries[0].status,'SUCCESS');assert.equal(entries[1].status,'UNCERTAIN');
+const result=vm.runInContext('evaluationData(row,skills)',context);
+assert.equal(result.level,'excellent');assert.equal(result.recordedLevel,true);assert.equal(result.note,'Recorded feedback');assert.equal(result.rated,2);assert.equal(result.extra,1);
+assert.deepEqual(Array.from(result.questions,q=>q.score),[4,5,null,null,null]);
+const missing=vm.runInContext('evaluationData({level:"normal"},skills)',context);
+assert.equal(missing.note,null);assert.equal(missing.recordedLevel,false);assert.equal(missing.rated,0);
+assert.ok(html.includes('<dialog id="evaluationDialog"'));assert.ok(html.includes('<th>Class</th><th>Student</th><th>Status</th><th>Evaluation</th>'));
+assert.ok(!html.includes('<th>Note</th><th>Scores</th>'));
+console.log('Saved evaluation, exact ratings and student identity matching passed.');

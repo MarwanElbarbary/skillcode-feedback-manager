@@ -35,9 +35,10 @@ class TestStore:
         self.workspaces[u]=copy.deepcopy(state)
     def sync(self,u,l,state,activity,logs,fn):assert self.leases.get(u)==l
     def before_restore(self,u,state):pass
-    def list_users(self):return list(self.users.values())
+    def list_users(self,removed=False):return [u for u in self.users.values() if (u["status"]=="removed")==removed]
     def set_status(self,u,s):
-        if u==OWNER:raise ValueError("owner")
+        allowed={"active":["pending","suspended","active"],"suspended":["pending","active","suspended"],"removed":["pending","active","suspended","removed"],"pending":["removed"]}
+        if u==OWNER or u not in self.users or self.users[u]["role"]=="admin" or self.users[u]["status"] not in allowed.get(s,[]):raise ValueError("invalid transition")
         self.users[u]["status"]=s
     def claim(self,u,url):
         if url in self.claims:return False
@@ -115,7 +116,7 @@ class V7Tests(unittest.TestCase):
     def finish(self,c,state):
         reply=c.post("/api/login/finish",data={"token":c.headers["x-token"],"nonce":state["finish_nonce"]})
         self.assertEqual(reply.status_code,200,reply.text)
-        self.assertIn("SkillCode Feedback V8.1",reply.text)
+        self.assertIn("SkillCode Feedback V8.2",reply.text)
         match=re.search(r"const token='([^']+)'",reply.text)
         self.assertIsNotNone(match)
         c.headers["x-token"]=match[1]
@@ -194,6 +195,35 @@ class V7Tests(unittest.TestCase):
         self.assertIn(b.get("/api/state").status_code,(401,403))
         self.assertEqual(a.post("/api/logout",json={}).status_code,200)
         self.assertEqual(a.get("/api/state").status_code,401)
+
+    def test_remove_instructor_preserves_workspace_and_denies_relogin(self):
+        a,b=self.client(),self.client()
+        self.login(a,"owner");self.login(b,"other",False)
+        before=copy.deepcopy(app.store.legacy)
+        self.assertEqual(a.post("/api/admin/users",json={"id":OWNER,"status":"removed"}).status_code,400)
+        self.assertEqual(a.post("/api/admin/users",json={"id":OTHER,"status":"removed"}).status_code,200)
+        self.assertEqual([u["_id"] for u in a.get("/api/admin/users").json()["users"]],[OWNER])
+        self.assertEqual([u["_id"] for u in a.get("/api/admin/users?removed=true").json()["users"]],[OTHER])
+        # Re-verification of the same SkillCode identity does not recreate a request.
+        self.assertEqual(b.post("/api/login/connect",json={}).status_code,200);self.wait(b,"login")
+        self.assertEqual(b.post("/api/login/remote_type",json={"text":"other"}).status_code,200);self.wait(b,"login")
+        self.assertEqual(b.post("/api/login/remote_save",json={}).status_code,200)
+        self.assertEqual(self.wait(b,"denied")["browser"]["status"],"denied")
+        self.assertEqual(b.get("/api/state").status_code,401)
+        self.assertEqual(a.post("/api/admin/users",json={"id":OTHER,"status":"active"}).status_code,400)
+        self.assertEqual(a.post("/api/admin/users",json={"id":OTHER,"status":"pending"}).status_code,200)
+        self.assertEqual(a.get("/api/admin/users?removed=true").json()["users"],[])
+        self.assertEqual(a.post("/api/admin/users",json={"id":OTHER,"status":"active"}).status_code,200)
+        self.login(b,"other")
+        self.assertEqual(b.post("/api/admin/users",json={"id":OWNER,"status":"removed"}).status_code,403)
+        self.assertEqual(b.get("/api/admin/users?removed=true").status_code,403)
+        payload={"period":"2026-12","levels":[],"notes":NOTES,"classes_draft":"My private class | "+URL}
+        self.assertEqual(b.post("/api/save",json=payload).status_code,200)
+        saved=copy.deepcopy(app.store.workspaces[OTHER])
+        self.assertEqual(a.post("/api/admin/users",json={"id":OTHER,"status":"removed"}).status_code,200)
+        self.assertIn(b.get("/api/state").status_code,(401,403))
+        self.assertEqual(app.store.workspaces[OTHER],saved)
+        self.assertEqual(app.store.legacy,before)
 
     def test_verify_failure_has_safe_stage(self):
         a=self.client()
@@ -353,7 +383,7 @@ class V7Tests(unittest.TestCase):
             self.assertEqual(state["job"]["action"],"collect")
             self.assertTrue(state["job"]["can_control"])
             # F5 reuses the same signed-in session and shows job flags.
-            self.assertIn("SkillCode Feedback V8.1",c.get("/").text)
+            self.assertIn("SkillCode Feedback V8.2",c.get("/").text)
             self.assertTrue(c.get("/api/state").json()["job"]["paused"])
             self.assertFalse(next_student.is_set())
             self.assertEqual(c.post("/api/resume",json={}).status_code,200)

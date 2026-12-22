@@ -27,3 +27,6 @@ A real browser visual check was attempted but the installed Chromium launcher ha
 
 ## V8.1
 22 offline Python tests pass (16 FastAPI integration tests, 1 storage test and 5 identity tests), plus both Node frontend tests. New tests cover cancellation while waiting and opening, bounded queue timeout/retry, cleanup of abandoned waiting and active login requests, concurrent browser slots with isolated screenshots, and the enabled cancel/retry controls. The existing automation stop/pause, single-student evaluation, verified session handoff and tenant isolation tests also pass. This is mock-browser/mock-database validation, not a live Render or SkillCode login/load test.
+
+## V8.2
+23 offline Python tests (17 FastAPI integration, 1 storage, 5 identity), and three Node checks passed. New tests exercise hidden removed accounts, denied re-login, protected owner, admin-only removal and restore, preservation of private workspace and existing history, and saved evaluation matching by stable student ID and normalized name, with no fabricated missing ratings or notes. Browser and database are simulated; no live SkillCode login, actual feedback submission, Render deployment or visual browser verification was performed.

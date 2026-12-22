@@ -13,15 +13,21 @@ def matches(doc,flt):
                 if op=="$lte" and (k not in doc or doc[k]>a):return False
                 if op=="$gt" and (k not in doc or doc[k]<=a):return False
                 if op=="$nin" and doc.get(k) in a:return False
+                if op=="$ne" and doc.get(k)==a:return False
+                if op=="$in" and doc.get(k) not in a:return False
         elif doc.get(k)!=v:return False
     return True
 class DuplicateKeyError(Exception):pass
 class Result:
     def __init__(self,n):self.matched_count=n
+class Cursor(list):
+    def sort(self,key,direction):return Cursor(sorted(self,key=lambda d:d.get(key,""),reverse=direction<0))
 class Collection:
     def __init__(self):self.docs={}
     def find_one(self,query,*a):
         return next((copy.deepcopy(x) for x in self.docs.values() if matches(x,query)),None)
+    def find(self,query,projection=None):
+        return Cursor(copy.deepcopy(x) for x in self.docs.values() if matches(x,query))
     def insert_one(self,d):
         if d["_id"] in self.docs:raise DuplicateKeyError()
         self.docs[d["_id"]]=copy.deepcopy(d)
@@ -83,6 +89,19 @@ class TestMigration(unittest.TestCase):
             st.release(u,"lease-A")
             with self.assertRaises(RuntimeError):st.save(u,"lease-A",actual)
             self.assertEqual(st.acquire(u,"lease-C",defaults),actual)
+            snapshot=copy.deepcopy(st.db.v7_workspaces.find_one({"_id":v}))
+            st.set_status(v,"removed")
+            self.assertFalse(st.permitted(v))
+            self.assertEqual(st.register({"id":"other","name":"Other again"})["status"],"removed")
+            self.assertNotIn(v,[x["_id"] for x in st.list_users()])
+            self.assertEqual([x["_id"] for x in st.list_users(removed=True)],[v])
+            self.assertEqual(st.db.v7_workspaces.find_one({"_id":v}),snapshot)
+            with self.assertRaises(ValueError):st.set_status(u,"removed")
+            with self.assertRaises(ValueError):st.set_status(v,"active")
+            st.set_status(v,"pending")
+            self.assertFalse(st.permitted(v))
+            st.set_status(v,"active")
+            self.assertTrue(st.permitted(v))
         finally:
             for k,m in old_modules.items():
                 if m is None:sys.modules.pop(k,None)

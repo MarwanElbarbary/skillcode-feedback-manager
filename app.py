@@ -22,7 +22,7 @@ try:
     if not os.getenv("MONGODB_URI"):raise RuntimeError("MongoDB URI required")
     store=MongoStore(os.environ["MONGODB_URI"],os.getenv("MONGODB_DB","skillcode"),verifier.owner_id)
 except Exception as e:storage_error="Storage or identity configuration failed: "+type(e).__name__
-app=FastAPI(title="SkillCode Feedback V8.1")
+app=FastAPI(title="SkillCode Feedback V8.2")
 # Use only one browser on the existing free instance. Owners may increase
 # this explicitly after allocating enough RAM for multiple Chromium processes.
 try:
@@ -30,7 +30,7 @@ try:
     if not 1<=browser_slots<=4:raise ValueError()
 except ValueError:
     browser_slots=1
-    print("[V8.1] Invalid SKILLCODE_BROWSER_SLOTS; using 1",flush=True)
+    print("[V8.2] Invalid SKILLCODE_BROWSER_SLOTS; using 1",flush=True)
 gate=BrowserGate(browser_slots);sessions={};retiring=[];registry=threading.RLock();attempts=collections.defaultdict(collections.deque)
 
 def cookie(response,r):
@@ -38,7 +38,7 @@ def cookie(response,r):
     return response
 
 def retire(r,reason="explicit_signout"):
-    print(f"[V8.1] session retired: {reason}",flush=True)
+    print(f"[V8.2] session retired: {reason}",flush=True)
     with registry:
         sessions.pop(r.sid,None)
         if r not in retiring:retiring.append(r)
@@ -78,16 +78,16 @@ def get_runtime(req,auth=False,csrf=True):
     if not r or r.closed:
         reason="cookie_missing" if not sid else "session_not_found"
         if req.url.path in ("/","/api/state","/api/login/finish"):
-            print(f"[V8.1] {req.url.path}: {reason}",flush=True)
+            print(f"[V8.2] {req.url.path}: {reason}",flush=True)
         raise HTTPException(401,"Sign in to SkillCode")
     if csrf and not hmac.compare_digest(req.headers.get("x-token",""),r.token):
-        if req.url.path in ("/api/state","/api/login/state"):print(f"[V8.1] {req.url.path}: csrf_mismatch",flush=True)
+        if req.url.path in ("/api/state","/api/login/state"):print(f"[V8.2] {req.url.path}: csrf_mismatch",flush=True)
         raise HTTPException(403,"Invalid session token")
     if time.time()-r.created>(ABSOLUTE_SECONDS if r.authenticated else 600):
         retire(r,"expired");raise HTTPException(401,"Session expired")
     if auth:
         if not r.authenticated or not r.uid:
-            if req.url.path=="/api/state":print("[V8.1] dashboard request arrived with pre-authentication session",flush=True)
+            if req.url.path=="/api/state":print("[V8.2] dashboard request arrived with pre-authentication session",flush=True)
             raise HTTPException(401,"Verify your SkillCode account first")
         if not store.permitted(r.uid):
             retire(r,"account_disabled");raise HTTPException(403,"Instructor account is disabled")
@@ -137,7 +137,7 @@ def home(request:Request):
             retire(r,"account_disabled");return HTMLResponse("Account disabled. Contact the administrator.",403)
         page="index.html"
     else:page="login.html"
-    print("[V8.1] home rendered "+("dashboard" if r.authenticated else "login"),flush=True)
+    print("[V8.2] home rendered "+("dashboard" if r.authenticated else "login"),flush=True)
     return render_page(r,page)
 
 def render_page(r,page):
@@ -166,20 +166,20 @@ def finish_verified_login(request,token,nonce):
         return finish_error("Your pre-login session expired or the browser did not send its cookie. Open SkillCode login again.",401)
     with r.lock:
         if not hmac.compare_digest(token,r.token):
-            print("[V8.1] finish rejected: csrf_mismatch",flush=True)
+            print("[V8.2] finish rejected: csrf_mismatch",flush=True)
             return finish_error("Sign-in confirmation token was not accepted. Return to the sign-in page.",403)
         if r.authenticated or not r.verified or not r.uid or r.busy:
-            print("[V8.1] finish rejected: not_ready",flush=True)
+            print("[V8.2] finish rejected: not_ready",flush=True)
             return finish_error("The verified workspace is not ready. Return to the sign-in page.",409)
         if not r.finish_nonce or not hmac.compare_digest(nonce,r.finish_nonce):
-            print("[V8.1] finish rejected: nonce_mismatch",flush=True)
+            print("[V8.2] finish rejected: nonce_mismatch",flush=True)
             return finish_error("Sign-in confirmation expired. Return to the sign-in page.",403)
         try:
             if not store.permitted(r.uid) or not store.heartbeat(r.uid,r.lease):
                 retire(r,"approval_or_lease_lost_at_finish")
                 return finish_error("The approved workspace is no longer available. Sign in again.",403)
         except Exception as e:
-            print("[V8.1] finish storage check failed: "+type(e).__name__,flush=True)
+            print("[V8.2] finish storage check failed: "+type(e).__name__,flush=True)
             return finish_error("MongoDB was unavailable during the final session check. Try again shortly.",503)
         # The top-level navigation rotates the authenticated cookie AND CSRF
         # token and returns the private dashboard directly. No follow-up
@@ -192,7 +192,7 @@ def finish_verified_login(request,token,nonce):
             r.token=secrets.token_urlsafe(32)
             sessions[r.sid]=r
             r.authenticated=True;r.created=time.time();r.finish_nonce=None
-        print("[V8.1] dashboard handoff completed; authenticated cookie sent",flush=True)
+        print("[V8.2] dashboard handoff completed; authenticated cookie sent",flush=True)
         return render_page(r,"index.html")
 
 @app.post("/api/login/finish")
@@ -232,27 +232,29 @@ def state(request:Request):
     with r.lock:
         if not r.dashboard_seen:
             r.dashboard_seen=True
-            print("[V8.1] first authenticated dashboard request accepted",flush=True)
+            print("[V8.2] first authenticated dashboard request accepted",flush=True)
     return r.user_state()
 
 @app.get("/api/backup")
 def backup(request:Request):return get_runtime(request,auth=True).backup()
 
 @app.get("/api/admin/users")
-def users(request:Request):
+def users(request:Request,removed:bool=False):
     r=get_runtime(request,auth=True)
     if r.user["role"]!="admin":raise HTTPException(403,"Administrator only")
     # Account administration only: no other instructor's student records.
-    return {"users":store.list_users()}
+    return {"users":store.list_users(removed=removed)}
 
 @app.post("/api/admin/users")
 def update_user(request:Request,d:dict):
     r=get_runtime(request,auth=True)
     if r.user["role"]!="admin":raise HTTPException(403,"Administrator only")
-    try:store.set_status(str(d["id"]),str(d["status"]))
+    uid,status=d.get("id"),d.get("status")
+    if not isinstance(uid,str) or not isinstance(status,str):raise HTTPException(400,"Invalid account or status")
+    try:store.set_status(uid,status)
     except ValueError as e:raise HTTPException(400,str(e))
-    if d["status"]=="suspended":
-        with registry:targets=[v for v in sessions.values() if v.uid==d["id"]]
+    if status in ("suspended","removed"):
+        with registry:targets=[v for v in sessions.values() if v.uid==uid]
         for target in targets:retire(target)
     return {"ok":True}
 

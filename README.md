@@ -1,6 +1,6 @@
-# SkillCode Feedback Manager V8.1 — cancellable login
+# SkillCode Feedback Manager V8.2 — account administration & evaluation history
 
-Existing V8 deployment: see UPDATE_V8_1.md. V8.1 preserves the modern interface, identity checks and data schema, and improves browser admission, cancellation and stale login cleanup. Keep existing environment settings and MongoDB database.
+Existing V8.1 deployment: see UPDATE_V8_2.md. V8.2 adds durable instructor removal and a read-only detail view for saved evaluations. Keep existing environment settings and MongoDB database.
 Multi-instructor feedback workspace. Existing SkillCode accounts only: no second dashboard password or self-selected account identity.
 
 ## Features
@@ -8,7 +8,7 @@ Multi-instructor feedback workspace. Existing SkillCode accounts only: no second
 - Server-side verification of the authenticated SkillCode instructor's ID through a configured, read-only, first-party current-account endpoint.
 - One private workspace per verified instructor. Separate scoped collections and backup ownership checks.
 - Owner-only migration of existing V6 data. Original documents stay unchanged.
-- Admin approval and suspension of verified instructor accounts (no reading or impersonating other instructors' workspaces).
+- Admin approval, suspension, removal and restoration of pending requests for verified instructor accounts (no reading or impersonating other instructors' workspaces).
 - Global one-browser queue; per-instructor process-memory browser state, live progress, pause/stop, release after each operation.
 - Monthly feedback, bulk level assignment, customized skill profiles, notes, automatic saved drafts/levels, CSV exports, backup/restore, manual uncertainty review.
 - Cross-account report reservation by hashed report path prevents automatic duplicate submission; review uncertain states manually.
@@ -34,5 +34,7 @@ python tests_v7.py
 python tests_storage.py
 python tests_identity.py
 node tests_frontend.js
+node tests_login_controls.js
+node tests_evaluation_view.js
 ```
 These tests use fake browser and database objects; no actual account credentials or student records. See TESTING.md.
