@@ -1,6 +1,6 @@
-# SkillCode Feedback Manager V7.2
+# SkillCode Feedback Manager V7.3
 
-Existing V7 or V7.1 deployment: see UPDATE_V7_2.md for the authenticated dashboard handoff fix. Keep all existing environment settings and the same MongoDB database.
+Existing V7, V7.1 or V7.2 deployment: see UPDATE_V7_3.md for safe live controls and individual report management. Keep all existing environment settings and the same MongoDB database.
 Multi-instructor feedback workspace. Existing SkillCode accounts only: no second dashboard password or self-selected account identity.
 
 ## Features
@@ -33,5 +33,6 @@ python -m pip install httpx
 python tests_v7.py
 python tests_storage.py
 python tests_identity.py
+node tests_frontend.js
 ```
 These tests use fake browser and database objects; no actual account credentials or student records. See TESTING.md.

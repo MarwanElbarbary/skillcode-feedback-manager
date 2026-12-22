@@ -9,12 +9,15 @@ SKILLS=['Identify the robot components','Identify the function of each robot com
 def norm(s): return re.sub(r'[^a-z0-9]','',s.lower())
 profiles={k:{norm(s):v for s,v in zip(SKILLS, scores)} for k,scores in zip(KEYS,[[5,5,5,5,4,5,5,5,4,5,5,5,5,4,5,5,5,5,5,4],[4,4,4,4,3,4,4,4,3,4,4,4,4,3,4,4,4,4,4,3],[3,3,3,3,3,3,3,3,3,3,4,4,4,3,4,3,3,3,3,3]])}
 NOTES={'excellent':['Continue challenging yourself with new robotics and programming tasks.','Keep developing your creativity and independent problem-solving skills.','Maintain your strong effort and explore new ways to build and program robots.','Continue practising advanced concepts and sharing your ideas confidently.'], 'normal':['Regular practice will help strengthen your robotics and programming skills.','Keep practising the concepts covered in class and ask questions when needed.','Focus on completing tasks independently and checking your solutions.','Continue developing your logical thinking through consistent practice.'], 'needs_improvement':['Focus on practising the basic robotics and programming concepts step by step.','Ask for support when needed and practise the activities regularly.','Work on understanding each instruction before moving to the next task.','Consistent practice and attention to the lesson will support your progress.']}
-def fill(page,r,profile):
+def fill(page,r,profile,checkpoint=None):
+    check=checkpoint or (lambda: None)
+    check()
     from urllib.parse import urlsplit
     import unicodedata
     def identity(text):
         return ''.join(c for c in unicodedata.normalize('NFKC', text).casefold() if c.isalnum())
     page.goto(r['feedback_url'],wait_until='domcontentloaded')
+    check()
     cells=page.locator('tbody td.skillRatingSkillCol')
     cells.first.wait_for(timeout=20000)
     expected=urlsplit(r['feedback_url']); actual=urlsplit(page.url)
@@ -28,6 +31,7 @@ def fill(page,r,profile):
     import time
     deadline=time.monotonic()+10
     while True:
+        before=time.monotonic();check();deadline+=time.monotonic()-before
         title=header.inner_text().strip()
         if identity(title) in (expected_name,expected_name+'report'): break
         if time.monotonic()>=deadline:
@@ -36,6 +40,7 @@ def fill(page,r,profile):
     expect(cells).to_have_count(len(profile),timeout=20000)
     seen=set(); chosen=[]
     for cell in cells.all():
+        check()
         skill=cell.inner_text().strip(); k=norm(skill)
         if k not in profile or k in seen: raise ValueError('Unknown or duplicate skill: '+skill)
         seen.add(k); row=cell.locator('xpath=..'); buttons=row.locator('button.skillRatingCircleBtn')
@@ -55,13 +60,16 @@ def fill(page,r,profile):
         chosen.append((row,buttons.nth(mapping[label])))
     if seen!=set(profile): raise ValueError('Skill list differs from approved profile')
     for row,target in chosen:
+        check()
         if target.get_attribute('aria-pressed')!='true': target.click()
         expect(target).to_have_attribute('aria-pressed','true')
         expect(row.locator('button.skillRatingCircleBtn[aria-pressed="true"]')).to_have_count(1)
+    check()
     textarea=page.locator('textarea[name="description"]:visible')
     expect(textarea).to_have_count(1)
     textarea.fill(r['_note']); expect(textarea).to_have_value(r['_note'])
     for row,target in chosen:
+        check()
         expect(target).to_have_attribute('aria-pressed','true')
         expect(row.locator('button.skillRatingCircleBtn[aria-pressed="true"]')).to_have_count(1)
     return len(chosen)

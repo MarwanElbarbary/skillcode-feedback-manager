@@ -129,10 +129,16 @@ def add_form_url(class_id: str, report_id: str, student_id: str) -> str:
     return f"{BASE}/classes/{class_id}/reports/{report_id}/student/{student_id}/add"
 
 
-def collect_class_students(page, class_name: str, sample_url: str, on_student=None, on_status=None) -> list[dict]:
+class AutomationCancelled(Exception):
+    """A safe, cooperative stop request before a submission."""
+
+def collect_class_students(page, class_name: str, sample_url: str, on_student=None, on_status=None, checkpoint=None) -> list[dict]:
+    check = checkpoint or (lambda: None)
+    check()
     class_id, report_id, class_url = parse_sample(sample_url)
     console_print(f"\n[DISCOVER] {class_name}: {class_url}")
     page.goto(class_url, wait_until="commit", timeout=30000)
+    check()
     view = page.get_by_text("View Student", exact=True)
     try:
         view.first.wait_for(timeout=20000)
@@ -145,6 +151,7 @@ def collect_class_students(page, class_name: str, sample_url: str, on_student=No
     # Try scrolling the inner main panel; keep all cards mounted whenever possible.
     previous = 0
     for _ in range(12):
+        check()
         count = view.count()
         if count == previous and count > 0:
             break
@@ -181,6 +188,7 @@ def collect_class_students(page, class_name: str, sample_url: str, on_student=No
         }"""
     names = []
     for index in range(count):
+        check()
         btn = view.nth(index)
         name = btn.evaluate(name_script)
         name = " ".join((name or "").split())
@@ -189,10 +197,12 @@ def collect_class_students(page, class_name: str, sample_url: str, on_student=No
     result = []
     failures = []
     for index, name in enumerate(names):
+        check()
         if on_status: on_status(f"{class_name}: checking student {index+1}/{count}")
         # Re-open class each time so the DOM and the student button still match.
         page.goto(class_url, wait_until="commit", timeout=30000)
         try:
+            check()
             view = page.get_by_text("View Student", exact=True)
             view.nth(count - 1).wait_for(state="visible", timeout=20000)
             if view.count() != count:
@@ -222,6 +232,7 @@ def collect_class_students(page, class_name: str, sample_url: str, on_student=No
             student_id = None
             end_at = time.monotonic() + 15
             while time.monotonic() < end_at:
+                before=time.monotonic();check();end_at+=time.monotonic()-before
                 new_pages = [p for p in page.context.pages if p not in old_pages]
                 for candidate in [*reversed(new_pages), page]:
                     maybe_id = extract_student_id(candidate.url)
@@ -245,6 +256,7 @@ def collect_class_students(page, class_name: str, sample_url: str, on_student=No
             verified = False
             verify_until = time.monotonic() + 8
             while time.monotonic() < verify_until:
+                before=time.monotonic();check();verify_until+=time.monotonic()-before
                 body = student_page.locator("body").inner_text(timeout=4000)
                 displayed = re.sub(r"[^\w]+", "", body.casefold())
                 if expected in displayed:
@@ -257,6 +269,7 @@ def collect_class_students(page, class_name: str, sample_url: str, on_student=No
                     f"at {student_page.url}. No roster entry created."
                 )
 
+            check()
             result.append({
                 "class_name": class_name, "student_name": name,
                 "level": "", "feedback_url": add_form_url(class_id, report_id, student_id),
@@ -266,6 +279,8 @@ def collect_class_students(page, class_name: str, sample_url: str, on_student=No
             if student_page is not page:
                 student_page.close()
             console_print(f"  {index + 1}/{count} - {name} (student ID: {student_id})")
+        except AutomationCancelled:
+            raise
         except Exception as exc:
             failures.append(f"#{index+1} {name or '[unknown]'}: {exc}")
             console_print(f"  [ERROR] #{index+1}: {exc}")

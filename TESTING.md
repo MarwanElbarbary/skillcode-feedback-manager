@@ -16,3 +16,6 @@ See UPDATE_V7_1.md for additional offline identity and safe diagnostics checks. 
 
 ## V7.2
 All 12 offline tests passed (6 FastAPI integration tests, 1 storage test, 5 identity tests). The new handoff regression test verifies that the status poll is read-only, invalid nonces fail, the top-level POST returns the dashboard and rotates the cookie and CSRF token, the first dashboard API request and root reload succeed, and the old session is denied. Python and JavaScript syntax checks passed. The test environment uses mocked browser and storage clients; actual Render/Firefox behavior still requires a trial.
+
+## V7.3
+Passed 16 offline Python tests (10 FastAPI integration, 1 storage, 5 identity), plus a Node test of the dashboard control state and per-student action availability. New integration coverage: collection pause/resume/stop, refresh during paused collection, safe cancellation while queued, manual confirmation and reset, rejection of confirmed or empty retry selections, evaluation of exactly one eligible student, preservation of a submission completed during stop, and no next student after stop. Python and JS syntax checked. Tests use fake browser and database; actual Render and SkillCode runtime remain unverified.

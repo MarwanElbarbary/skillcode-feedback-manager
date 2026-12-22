@@ -1,5 +1,7 @@
 """Offline multi-instructor tests. Does not use real SkillCode, MongoDB or student data."""
-import copy,os,re,time,unittest
+import copy,os,re,time,unittest,threading
+from unittest.mock import patch
+import runtime
 from pathlib import Path
 os.environ["CLOUD_MODE"]="0"
 os.environ["MONGODB_URI"]=""
@@ -112,7 +114,7 @@ class V7Tests(unittest.TestCase):
     def finish(self,c,state):
         reply=c.post("/api/login/finish",data={"token":c.headers["x-token"],"nonce":state["finish_nonce"]})
         self.assertEqual(reply.status_code,200,reply.text)
-        self.assertIn("SkillCode Feedback V7.2",reply.text)
+        self.assertIn("SkillCode Feedback V7.3",reply.text)
         match=re.search(r"const token='([^']+)'",reply.text)
         self.assertIsNotNone(match)
         c.headers["x-token"]=match[1]
@@ -211,7 +213,7 @@ class V7Tests(unittest.TestCase):
         self.login(a,"owner");self.login(b,"other",False)
         a.post("/api/admin/users",json={"id":OTHER,"status":"active"});self.login(b,"other")
         other_url="https://system.skill-code.com/classes/10/reports/20/student/30/add"
-        def collect(page,name,url,on_student,on_status):
+        def collect(page,name,url,on_student,on_status,checkpoint=None):
             r={"student_name":"Student "+page.context.data["id"],"class_name":name,"feedback_url":other_url,"level":""}
             on_student(r);return [r]
         app.bot.collect_class_students=collect
@@ -243,6 +245,110 @@ class V7Tests(unittest.TestCase):
         self.assertEqual(b.get("/api/browser-image").content,b"frame-blank")
         self.assertEqual(a.get("/api/browser-image").status_code,404)
 
+    def state_until(self,c,predicate):
+        for _ in range(400):
+            result=c.get("/api/state");self.assertEqual(result.status_code,200,result.text)
+            state=result.json()
+            if predicate(state):return state
+            time.sleep(.015)
+        self.fail("State did not reach expected condition: "+str(state.get("job")))
+    def test_collect_pause_resume_stop_survives_refresh(self):
+        c=self.client();self.login(c,"owner")
+        began=threading.Event();proceed=threading.Event();next_student=threading.Event();hold=threading.Event()
+        def collect(page,name,url,on_student,on_status,checkpoint=None):
+            on_status("Checking first student")
+            began.set();self.assertTrue(proceed.wait(3))
+            checkpoint()
+            on_student({"student_name":"New Mock Student","class_name":name,"feedback_url":"https://system.skill-code.com/classes/1/reports/2/student/99/add","level":""})
+            on_status("Checking second student");next_student.set();self.assertTrue(hold.wait(3));checkpoint()
+            self.fail("Cancelled collection must not reach normal completion")
+        with patch.object(app.bot,"collect_class_students",collect):
+            self.assertEqual(c.post("/api/collect",json={"period":"2026-11","classes":[{"name":"Mock","url":URL}]}).status_code,200)
+            self.assertTrue(began.wait(3))
+            self.assertEqual(c.post("/api/pause",json={}).status_code,200)
+            proceed.set()
+            state=self.state_until(c,lambda s:s["job"]["paused"])
+            self.assertEqual(state["job"]["action"],"collect")
+            self.assertTrue(state["job"]["can_control"])
+            # F5 reuses the same signed-in session and shows job flags.
+            self.assertIn("SkillCode Feedback V7.3",c.get("/").text)
+            self.assertTrue(c.get("/api/state").json()["job"]["paused"])
+            self.assertFalse(next_student.is_set())
+            self.assertEqual(c.post("/api/resume",json={}).status_code,200)
+            self.assertTrue(next_student.wait(3))
+            self.assertEqual(c.post("/api/stop",json={}).status_code,200)
+            self.assertTrue(c.get("/api/state").json()["job"]["stop_requested"])
+            hold.set();after=self.state_until(c,lambda s:not s["busy"])
+            self.assertEqual(after["months"]["2026-11"],app.store.legacy["months"]["2026-11"])
+            self.assertFalse(after["job"]["can_control"])
+            self.assertIn("Previous roster retained",after["activity"]["message"])
+    def test_stop_queued_operation(self):
+        c=self.client();self.login(c,"owner")
+        blocker=object()
+        with app.gate.cv:app.gate.holder=blocker
+        calls=[]
+        try:
+            with patch.object(app.bot,"collect_class_students",lambda *a,**k:calls.append(True)):
+                self.assertEqual(c.post("/api/collect",json={"period":"2026-11","classes":[{"name":"Mock","url":URL}]}).status_code,200)
+                self.state_until(c,lambda s:s["queue_position"]>0)
+                self.assertEqual(c.post("/api/stop",json={}).status_code,200)
+                state=self.state_until(c,lambda s:not s["busy"])
+            self.assertEqual(calls,[])
+            self.assertEqual(state["months"]["2026-11"],app.store.legacy["months"]["2026-11"])
+        finally:app.gate.release(blocker)
+
+    def test_manual_resolution_and_single_student_retry(self):
+        c=self.client()
+        u2="https://system.skill-code.com/classes/1/reports/2/student/4/add"
+        u3="https://system.skill-code.com/classes/1/reports/2/student/5/add"
+        m=app.store.legacy["months"]["2026-11"]
+        m["rows"]+= [{"student_name":"Other Mock "+str(i),"class_name":"Mock","feedback_url":u,"level":"normal"} for i,u in enumerate([u2,u3])]
+        m["progress"][u2]="FAILED_BEFORE_SUBMIT"
+        self.login(c,"owner")
+        def review(url,status,confirmed=True):
+            return c.post("/api/resolve_report",json={"period":"2026-11","url":url,"status":status,"confirmed":confirmed})
+        app.store.seed_claim(OWNER,URL)
+        self.assertEqual(review(URL,"PENDING",False).status_code,400)
+        self.assertEqual(review(URL,"PENDING").status_code,200)
+        self.assertNotIn(URL,app.store.claims)
+        self.assertEqual(review(u2,"SUCCESS_MANUAL").status_code,200)
+        self.assertEqual(review(u2,"PENDING").status_code,400)
+        self.assertEqual(review("https://system.skill-code.com/classes/1/reports/2/student/99/add","PENDING").status_code,400)
+        saved=c.get("/api/state").json()["months"]["2026-11"]
+        self.assertEqual(saved["progress"][URL],"PENDING")
+        self.assertEqual(saved["progress"][u2],"SUCCESS_MANUAL")
+        self.assertEqual(saved["rows"][0]["review_history"][-1]["from"],"UNCERTAIN")
+        self.assertEqual(app.store.workspaces[OWNER]["months"]["2026-11"]["progress"][URL],"PENDING")
+        payload={"period":"2026-11","levels":["normal"]*3,"notes":NOTES,"confirm":"RUN"}
+        self.assertEqual(c.post("/api/run",json={**payload,"targets":[]}).status_code,400)
+        self.assertEqual(c.post("/api/run",json={**payload,"targets":[u2]}).status_code,400)
+        calls=[]
+        with patch.object(runtime,"fill",lambda *a,**k:None),patch.object(app.bot,"submit_and_verify",lambda page,row:(calls.append(row["feedback_url"]) or "SUCCESS","mock")):
+            self.assertEqual(c.post("/api/run",json={**payload,"targets":[URL]}).status_code,200)
+            state=self.state_until(c,lambda s:not s["busy"])
+        self.assertEqual(calls,[URL])
+        self.assertEqual(state["months"]["2026-11"]["progress"][URL],"SUCCESS")
+        self.assertNotIn(u3,state["months"]["2026-11"]["progress"])
+        self.assertEqual(review(URL,"PENDING").status_code,400)
+        self.assertEqual(review(u3,"SUCCESS_MANUAL").status_code,200)
+    def test_stop_during_submit_preserves_result_and_skips_next(self):
+        c=self.client()
+        m=app.store.legacy["months"]["2026-11"];m["progress"].clear()
+        u2="https://system.skill-code.com/classes/1/reports/2/student/4/add"
+        m["rows"].append({"student_name":"Second Mock","class_name":"Mock","feedback_url":u2,"level":"normal"})
+        self.login(c,"owner")
+        submitted=threading.Event();finish=threading.Event();calls=[]
+        def submit(page,row):
+            calls.append(row["feedback_url"]);submitted.set()
+            self.assertTrue(finish.wait(3));return "SUCCESS","mock"
+        with patch.object(runtime,"fill",lambda *a,**k:None),patch.object(app.bot,"submit_and_verify",submit):
+            self.assertEqual(c.post("/api/run",json={"period":"2026-11","levels":["normal"]*2,"notes":NOTES,"confirm":"RUN"}).status_code,200)
+            self.assertTrue(submitted.wait(3))
+            self.assertEqual(c.post("/api/stop",json={}).status_code,200)
+            self.assertEqual(c.post("/api/resolve_report",json={"period":"2026-11","url":URL,"status":"PENDING","confirmed":True}).status_code,409)
+            finish.set();s=self.state_until(c,lambda s:not s["busy"])
+        self.assertEqual(calls,[URL]);self.assertEqual(s["months"]["2026-11"]["progress"][URL],"SUCCESS")
+        self.assertNotIn(u2,s["months"]["2026-11"]["progress"])
     def test_identity_config_no_unsafe_endpoint(self):
         with self.assertRaises(ValueError):Verifier("https://system.skill-code.com",{"SKILLCODE_IDENTITY_URL":"https://example.com/person","SKILLCODE_ID_PATH":"id","SKILLCODE_OWNER_ID":"1"})
         v=Verifier("https://system.skill-code.com",{"SKILLCODE_IDENTITY_URL":"https://apisystem.skill-code.com/example","SKILLCODE_ID_PATH":"data.id","SKILLCODE_OWNER_ID":"1"})

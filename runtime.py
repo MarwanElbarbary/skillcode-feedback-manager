@@ -7,7 +7,9 @@ from feedback import KEYS,SKILLS,NOTES,profiles,norm,fill,validate_backup,resour
 from identity import IdentityError,origin
 from storage import WorkspaceError
 
-PROTECTED={"SUCCESS","SUCCESS_MANUAL","IN_FLIGHT","UNCERTAIN"}
+CONFIRMED={"SUCCESS","SUCCESS_MANUAL"}
+PROTECTED=CONFIRMED|{"IN_FLIGHT","UNCERTAIN"}
+JOB_ACTIONS={"collect","preview","run"}
 LOGIN_ACTIONS={"connect","remote_clear","remote_click","remote_type","remote_key","remote_refresh","remote_scroll","remote_save","disconnect"}
 
 class BrowserGate:
@@ -38,7 +40,7 @@ class Runtime:
         self.store=store;self.verifier=verifier;self.gate=gate
         self.sid=secrets.token_urlsafe(32);self.token=secrets.token_urlsafe(32);self.lease=secrets.token_urlsafe(24)
         self.lock=threading.RLock();self.jobs=queue.Queue();self.stop_event=threading.Event();self.pause_event=threading.Event()
-        self.finish_nonce=None;self.dashboard_seen=False;self.initial_projection_pending=False;self.closed=False;self.authenticated=False;self.verified=False;self.user=None;self.uid=None;self.connected=False;self.busy=False
+        self.finish_nonce=None;self.dashboard_seen=False;self.initial_projection_pending=False;self.closed=False;self.authenticated=False;self.verified=False;self.user=None;self.uid=None;self.connected=False;self.busy=False;self.job_action=None;self.paused=False
         self.state={"months":{},"profiles":copy.deepcopy(profiles)}
         self.published_state=copy.deepcopy(self.state)
         self.logs=[];self.storage_error="";self.activity={"phase":"Idle","message":"Ready","period":"","rows":[],"done":0,"total":0}
@@ -66,7 +68,7 @@ class Runtime:
     def user_state(self):
         # No global roster or other user's runtime is ever exposed.
         with self.lock:
-            return {**copy.deepcopy(self.published_state),"busy":self.busy,"connected":self.connected,"log":self.logs[-100:],"storage":"MongoDB Atlas","error":self.storage_error,"skills":SKILLS,"activity":copy.deepcopy(self.activity),"default_notes":NOTES,"resources":resources(),"browser":self.browser_state(),"user":{"name":self.user["display_name"],"role":self.user["role"]},"queue_position":self.gate.position(self)}
+            return {**copy.deepcopy(self.published_state),"busy":self.busy,"connected":self.connected,"log":self.logs[-100:],"storage":"MongoDB Atlas","error":self.storage_error,"skills":SKILLS,"activity":copy.deepcopy(self.activity),"default_notes":NOTES,"resources":resources(),"browser":self.browser_state(),"user":{"name":self.user["display_name"],"role":self.user["role"]},"queue_position":self.gate.position(self),"job":{"action":self.job_action,"can_control":self.busy and self.job_action in JOB_ACTIONS,"pause_requested":self.pause_event.is_set(),"paused":self.paused,"stop_requested":self.stop_event.is_set()}}
     def browser_state(self):
         return {"cloud":True,"status":self.browser_status,"message":self.browser_message,"image_revision":self.browser_revision,"image_available":self.remote_image is not None,"preview_revision":self.preview_revision,"preview_available":self.remote_preview is not None}
     def login_state(self):
@@ -95,6 +97,26 @@ class Runtime:
             if action not in ("connect","remote_clear","disconnect") and self.browser_status!="login":raise HTTPException(409,"Open login first")
             if action in ("connect","remote_clear"):self.stop_event.clear();self.set_browser("queued","Waiting for the browser",clear=True)
             self.busy=True;self.jobs.put((action,data))
+    def checkpoint(self, message=None):
+        """Cooperative pause/stop before browser operations; never interrupt a write."""
+        if self.closed or self.stop_event.is_set():
+            raise bot.AutomationCancelled("Stopped safely.")
+        if self.pause_event.is_set():
+            before=message or self.activity.get("message","")
+            with self.lock:self.paused=True;self.activity["message"]="Paused at a safe point. Resume or stop."
+            start=time.monotonic()
+            try:
+                while self.pause_event.is_set():
+                    if self.closed or self.stop_event.is_set():raise bot.AutomationCancelled("Stopped safely.")
+                    if time.monotonic()-start>180:
+                        self.stop_event.set();raise bot.AutomationCancelled("Paused for three minutes; stopped to release the shared browser.")
+                    time.sleep(.2)
+            finally:
+                with self.lock:self.paused=False
+            if self.closed or self.stop_event.is_set():raise bot.AutomationCancelled("Stopped safely.")
+            self.activity["message"]=before
+        if message:self.activity["message"]=message
+
     def worker(self):
         pw=ctx=page=browser=None;session=None;login_touch=0
         def release():
@@ -111,6 +133,7 @@ class Runtime:
         def launch(snapshot=None):
             nonlocal pw,ctx,page,browser
             self.gate.acquire(self)
+            if snapshot:self.checkpoint()
             self.set_browser("opening" if not snapshot else "working","Opening isolated browser…")
             pw=bot.sync_playwright().start()
             browser=pw.chromium.launch(headless=True,args=["--disable-dev-shm-usage","--disable-gpu","--renderer-process-limit=1","--disable-background-networking"])
@@ -204,15 +227,18 @@ class Runtime:
                             # The authoritative workspace has already been opened.
                             with self.lock:self.connected=True;self.verified=True;self.initial_projection_pending=True
                             self.set_browser("ready","Account verified. Your private workspace is ready.",clear=True)
-                            print("[V7.2] login verified; workspace opened",flush=True)
+                            print("[V7.3] login verified; workspace opened",flush=True)
                         if page and action!="remote_save":
                             page.wait_for_timeout(350);self.update_frame(page)
                     else:
+                        self.checkpoint()
                         authorize_job()
                         if not session or not self.connected:raise IdentityError("Sign in again to SkillCode.")
                         launch(session)
+                        self.checkpoint()
                         identity=verify()
                         if str(identity["id"])!=str(self.user["provider_id"]):raise IdentityError("SkillCode account changed. Sign in again.")
+                        self.checkpoint()
                         self.execute(action,d,page,authorize_job)
                         session=snapshot()
                 except Exception as e:
@@ -221,7 +247,7 @@ class Runtime:
                         # log exception repr, credentials, response body or PII.
                         code=getattr(e,"code",None)
                         diagnostic=f"{stage}/{type(e).__name__}"+(f"/{code}" if type(code) is int else "")
-                        print(f"[V7.2] login failure {diagnostic}",flush=True)
+                        print(f"[V7.3] login failure {diagnostic}",flush=True)
                         if isinstance(e,(IdentityError,WorkspaceError)):msg=str(e)+f" [{diagnostic}]"
                         elif action!="remote_save" and isinstance(e,ValueError):msg="Invalid browser action."
                         else:
@@ -238,16 +264,21 @@ class Runtime:
                                 except Exception:pass
                                 self.uid=None;self.user=None;self.state={"months":{},"profiles":copy.deepcopy(profiles)};self.published_state=copy.deepcopy(self.state)
                     else:
-                        msg=str(e) if isinstance(e,(IdentityError,ValueError)) else "Automation stopped: "+type(e).__name__+". Review statuses before running again."
-                        self.logs.append(msg);self.activity["message"]=msg
-                        if isinstance(e,IdentityError):session=None;self.connected=False
+                        if isinstance(e,bot.AutomationCancelled) or self.stop_event.is_set() and isinstance(e,ValueError) and str(e)=="Queued job cancelled":
+                            msg=str(e)+(" Previous roster retained; incomplete collection was not saved." if action=="collect" else " Completed submissions are preserved.")
+                            self.logs.append(msg);self.activity["message"]=msg
+                        else:
+                            msg=str(e) if isinstance(e,(IdentityError,ValueError)) else "Automation stopped: "+type(e).__name__+". Review statuses before running again."
+                            self.logs.append(msg);self.activity["message"]=msg
+                            if isinstance(e,IdentityError):session=None;self.connected=False
                 finally:
                     if action not in LOGIN_ACTIONS:
+                        with self.lock:self.job_action=None;self.paused=False
                         release()
                         self.set_browser("ready" if self.connected else "closed","Current SkillCode login ready." if self.connected else "Sign out and sign in again.",clear=True)
                         try:self.sync_collections()
                         except Exception:self.logs.append("Projection sync failed; primary workspace retained")
-                    with self.lock:self.busy=False;self.activity["phase"]="Idle"
+                    with self.lock:self.busy=False;self.job_action=None;self.paused=False;self.pause_event.clear();self.stop_event.clear();self.activity["phase"]="Idle"
         finally:
             release();session=None;self.connected=False
             if self.uid:
@@ -259,7 +290,7 @@ class Runtime:
         if action=="collect":
             old={r["feedback_url"]:r for r in m["rows"]};rows=[]
             self.activity.update(phase="Collecting",period=period,rows=[],done=0,total=len(d["classes"]))
-            def update(msg):self.activity["message"]=msg;self.logs.append(msg)
+            def update(msg):self.checkpoint(msg);self.logs.append(msg)
             def discovered(r):
                 prior=old.get(r["feedback_url"],{})
                 # Match identity before reusing the current-month setting.
@@ -273,10 +304,11 @@ class Runtime:
                 self.activity["rows"].append(copy.deepcopy(r))
             for c in d["classes"]:
                 authorize()
-                if self.stop_event.is_set():raise ValueError("Collection cancelled")
+                self.checkpoint()
                 update("Opening "+c["name"])
-                rows.extend(bot.collect_class_students(page,c["name"],c["url"],discovered,update))
+                rows.extend(bot.collect_class_students(page,c["name"],c["url"],discovered,update,checkpoint=self.checkpoint))
                 self.activity["done"]+=1
+            self.checkpoint()
             if not rows or len({r["feedback_url"] for r in rows})!=len(rows):raise ValueError("Empty or duplicate roster")
             if any(r["feedback_url"] in other["progress"] for q,other in self.state["months"].items() if q!=period for r in rows):raise ValueError("Report links already used in another month")
             # Preserve protected records removed from a later collection.
@@ -284,15 +316,11 @@ class Runtime:
             rows.extend(copy.deepcopy(r) for r in m["rows"] if r["feedback_url"] not in seen and m["progress"].get(r["feedback_url"]) in PROTECTED)
             m.update(rows=rows,classes=d["classes"],class_draft="\n".join(c["name"]+" | "+c["url"] for c in d["classes"]),collected=True)
             self.persist();self.logs.append(f"Collected {len(rows)} students");return
-        rows=[r for r in m["rows"] if not d.get("targets") or r["feedback_url"] in d["targets"]] if action=="run" else [r for r in m["rows"] if m["progress"].get(r["feedback_url"]) not in PROTECTED][:1]
+        rows=[r for r in m["rows"] if m["progress"].get(r["feedback_url"]) not in PROTECTED and ("targets" not in d or r["feedback_url"] in d["targets"])]
+        if action=="preview":rows=rows[:1]
         self.activity.update(phase="Evaluating" if action=="run" else "Preview",period=period,rows=[],done=0,total=len(rows))
         for r in rows:
-            pause_start=time.monotonic()
-            while self.pause_event.is_set() and not self.stop_event.is_set():
-                if time.monotonic()-pause_start>180:
-                    self.stop_event.set();self.logs.append("Paused too long; stopped safely to release shared browser.");break
-                self.activity["message"]="Paused between students";time.sleep(.25)
-            if self.stop_event.is_set():break
+            self.checkpoint()
             authorize()
             key=r["feedback_url"]
             if m["progress"].get(key) in PROTECTED:self.activity["done"]+=1;continue
@@ -301,21 +329,24 @@ class Runtime:
             try:
                 r["_note"]=self.note_for(period,m,r);r["_level"]=r["level"]
                 r["_scores"]=copy.deepcopy(r.get("custom_scores",{}).get(r["level"],m.get("profiles",self.state["profiles"])[r["level"]]))
-                fill(page,r,r["_scores"])
+                fill(page,r,r["_scores"],checkpoint=self.checkpoint)
+                self.checkpoint()
                 if action=="preview":
                     frame=page.screenshot(full_page=True,timeout=10000)
                     with self.lock:self.remote_preview=frame;self.preview_revision+=1
                     self.logs.append("Preview filled; not submitted.");break
                 authorize()
-                if self.stop_event.is_set():break
+                self.checkpoint()
                 if not self.store.claim(self.uid,key):
                     m["progress"][key]="UNCERTAIN";self.persist()
                     self.logs.append("Report already reserved or previously attempted. Inspect SkillCode before further action.")
                     break
                 m["progress"][key]="IN_FLIGHT";self.persist();attempted=True
-                status,detail=bot.submit_and_verify(page,r)
+                self.activity["message"]="Submitting "+r["student_name"]+"; waiting for confirmation (safe stop waits here).";status,detail=bot.submit_and_verify(page,r)
                 m["progress"][key]=status if status=="SUCCESS" else "UNCERTAIN"
                 self.persist();self.logs.append(r["student_name"]+": "+m["progress"][key])
+            except bot.AutomationCancelled:
+                raise
             except Exception as e:
                 if action=="run":
                     m["progress"][key]="UNCERTAIN" if attempted else "FAILED_BEFORE_SUBMIT";self.persist()
@@ -338,11 +369,12 @@ class Runtime:
             if self.closed or not self.authenticated: raise HTTPException(401,'Sign in again')
             if action not in ('pause','resume','stop','restore','resolve_report','profiles','import','reuse','collect','draft','save','preview','run'):raise HTTPException(404,'Unknown action')
             if action in ('pause','resume','stop'):
-                if not self.busy or self.activity ['phase']not in ('run','Evaluating'):raise HTTPException (409 ,'No evaluation running')
+                if not self.busy or self.job_action not in JOB_ACTIONS:raise HTTPException(409,"No controllable job running")
+                if self.stop_event.is_set() and action!="stop":raise HTTPException(409,"Stop already requested")
                 if action =='pause':self.pause_event .set ()
                 elif action =='resume':self.pause_event .clear ()
                 else :self.stop_event .set ();self.pause_event .clear ()
-                return {'ok':True }
+                return {'ok':True,'stop_requested':self.stop_event.is_set(),'pause_requested':self.pause_event.is_set()}
             if self.busy :raise HTTPException (409 ,'Job running')
             if self.storage_error :raise HTTPException (503 ,self.storage_error )
             try :
@@ -378,19 +410,35 @@ class Runtime:
                         url =d ['url'];target =d ['status']
                         if target not in ('SUCCESS_MANUAL','PENDING')or d .get ('confirmed')is not True :raise ValueError ('Explicit review confirmation required')
                         row =next ((r for r in m ['rows']if r ['feedback_url']==url ),None )
-                        old =m ['progress'].get (url )
-                        if not row or old not in ('UNCERTAIN','IN_FLIGHT'):raise ValueError ('Only uncertain reports can be resolved')
-                        previous =copy .deepcopy (row )
-                        row .setdefault ('review_history',[]).append ({'from':old ,'to':target ,'at':time .strftime ('%Y-%m-%dT%H:%M:%SZ',time .gmtime ()),'method':'manual review'})
-                        m ['progress'][url ]=target 
-                        try :self.persist ()
-                        except Exception :
-                            row .clear ();row .update (previous );m ['progress'][url ]=old 
-                            raise 
-                        if target=='PENDING':self.store.clear_claim(self.uid,url)
-                        else:self.store.seed_claim(self.uid,url)
-                        self.logs .append ('Manual report review: '+row ['student_name']+' -> '+target )
-                        return {'ok':True }
+                        old=m["progress"].get(url,"PENDING")
+                        if not row:raise ValueError("Student not found in this month")
+                        if old in CONFIRMED:raise ValueError("Confirmed reports cannot be reset or submitted again")
+                        # Prevent clearing a protected reservation referenced by another month.
+                        from urllib.parse import urlsplit
+                        path=urlsplit(url).path.rstrip("/")
+                        if target=="PENDING" and any(
+                            urlsplit(other_url).path.rstrip("/")==path and other_status in PROTECTED
+                            for other_period,other_month in self.state["months"].items()
+                            for other_url,other_status in other_month["progress"].items()
+                            if (other_period,other_url)!=(p,url)
+                        ):raise ValueError("Report is protected by another saved record")
+                        if not self.store.heartbeat(self.uid,self.lease):raise ValueError("Workspace expired; sign in again")
+                        previous=copy.deepcopy(row)
+                        existed=url in m["progress"]
+                        # Reserve first when manually confirmed, so a failure never
+                        # leaves a confirmed report without duplicate protection.
+                        if target=="SUCCESS_MANUAL":self.store.seed_claim(self.uid,url)
+                        row.setdefault("review_history",[]).append({"from":old,"to":target,"at":time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime()),"method":"manual review"})
+                        m["progress"][url]=target
+                        try:self.persist()
+                        except Exception:
+                            row.clear();row.update(previous)
+                            if existed:m["progress"][url]=old
+                            else:m["progress"].pop(url,None)
+                            raise
+                        if target=="PENDING":self.store.clear_claim(self.uid,url)
+                        self.logs.append("Manual report review: "+row["student_name"]+" -> "+target)
+                        return {"ok":True}
                     if action =='profiles':
                         values =d ['profiles'];expected ={norm (x )for x in SKILLS }
                         if set (values )!=set (KEYS )or any (set (v )!=expected or any (type (n )is not int or not 1 <=n <=5 for n in v .values ())for v in values .values ()):raise ValueError ('Invalid profiles')
@@ -439,6 +487,14 @@ class Runtime:
                         if any (not d ['notes'].get (k )or not all (isinstance (n ,str )and n .strip ()for n in d ['notes'][k ])for k in KEYS ):raise ValueError ('Missing notes')
                         if action !='save'and (not m ['collected']or not m ['rows']):raise ValueError ('Collect current month first')
                         if action =='run'and d .get ('confirm')!='RUN':raise ValueError ('Confirmation required')
+                        if action in ("run","preview"):
+                            eligible={r["feedback_url"] for r in m["rows"] if m["progress"].get(r["feedback_url"]) not in PROTECTED}
+                            if "targets" in d:
+                                targets=d["targets"]
+                                if not isinstance(targets,list) or not targets or any(not isinstance(u,str) for u in targets) or not set(targets)<=eligible:
+                                    raise ValueError("Choose one or more pending or failed students only. Review uncertain reports first.")
+                            elif not eligible:raise ValueError("No pending students to evaluate. Review uncertain reports first.")
+
                         for r ,k in zip (m ['rows'],d ['levels']):
                             if m ['progress'].get (r ['feedback_url'])not in ('SUCCESS','SUCCESS_MANUAL','IN_FLIGHT','UNCERTAIN'):r ['level']=k 
                         m ['notes']=d ['notes']
@@ -452,5 +508,5 @@ class Runtime:
                 if action =='preview':
                     self.remote_preview =None 
                     self.preview_revision +=1 
-                self.busy =True ;self.jobs .put ((action ,d ));return {'ok':True }
+                self.job_action=action;self.paused=False;self.busy=True;self.jobs.put((action,copy.deepcopy(d)));return {'ok':True}
             except Exception as e :raise HTTPException (400 ,str (e ))
