@@ -5,6 +5,7 @@ from fastapi import HTTPException
 import skillcode_bot as bot
 from feedback import KEYS,SKILLS,NOTES,profiles,norm,fill,validate_backup,resources
 from identity import IdentityError,origin
+from storage import WorkspaceError
 
 PROTECTED={"SUCCESS","SUCCESS_MANUAL","IN_FLIGHT","UNCERTAIN"}
 LOGIN_ACTIONS={"connect","remote_clear","remote_click","remote_type","remote_key","remote_refresh","remote_scroll","remote_save","disconnect"}
@@ -37,7 +38,7 @@ class Runtime:
         self.store=store;self.verifier=verifier;self.gate=gate
         self.sid=secrets.token_urlsafe(32);self.token=secrets.token_urlsafe(32);self.lease=secrets.token_urlsafe(24)
         self.lock=threading.RLock();self.jobs=queue.Queue();self.stop_event=threading.Event();self.pause_event=threading.Event()
-        self.closed=False;self.authenticated=False;self.verified=False;self.user=None;self.uid=None;self.connected=False;self.busy=False
+        self.initial_projection_pending=False;self.closed=False;self.authenticated=False;self.verified=False;self.user=None;self.uid=None;self.connected=False;self.busy=False
         self.state={"months":{},"profiles":copy.deepcopy(profiles)}
         self.published_state=copy.deepcopy(self.state)
         self.logs=[];self.storage_error="";self.activity={"phase":"Idle","message":"Ready","period":"","rows":[],"done":0,"total":0}
@@ -119,7 +120,12 @@ class Runtime:
                 ctx.add_init_script("if(location.origin==="+json.dumps(bot.BASE)+"){const values="+json.dumps(snapshot["tab"])+";for(const [k,v] of Object.entries(values)){if(sessionStorage.getItem(k)===null)sessionStorage.setItem(k,v)}}")
             page=ctx.new_page();page.set_default_timeout(12000);page.set_default_navigation_timeout(35000)
         def snapshot():
-            return {"storage":ctx.storage_state(indexed_db=True),"tab":page.evaluate("()=>Object.fromEntries(Object.entries(sessionStorage))") if origin(page.url)==origin(bot.BASE) else {}}
+            # Cookie/localStorage capture is sufficient for cookie-backed
+            # authentication; IndexedDB is optional. Verify the account again
+            # after restoring the snapshot before every automation job.
+            try:storage=ctx.storage_state(indexed_db=True)
+            except Exception:storage=ctx.storage_state()
+            return {"storage":storage,"tab":page.evaluate("()=>Object.fromEntries(Object.entries(sessionStorage))") if origin(page.url)==origin(bot.BASE) else {}}
         def authorize_job():
             if self.closed or not self.store.permitted(self.uid) or not self.store.heartbeat(self.uid,self.lease):
                 raise IdentityError("Instructor access expired or disabled.")
@@ -129,6 +135,16 @@ class Runtime:
             while not self.closed:
                 try:action,d=self.jobs.get(timeout=2.5)
                 except queue.Empty:
+                    # Derived collections are refreshed after the dashboard
+                    # session is established, not on the login critical path.
+                    with self.lock:
+                        project=self.initial_projection_pending and self.authenticated and not self.busy and not self.closed
+                        if project:self.initial_projection_pending=False;self.busy=True
+                    if project:
+                        try:self.sync_collections()
+                        except Exception:self.logs.append("Projection synchronization failed; primary workspace retained")
+                        finally:
+                            with self.lock:self.busy=False
                     if page and self.browser_status=="login":
                         if time.monotonic()-login_touch>180:
                             release();self.set_browser("closed","Login browser timed out. Open a fresh login.",clear=True)
@@ -137,6 +153,7 @@ class Runtime:
                             except Exception:pass
                     continue
                 if action=="shutdown" or self.closed:break
+                stage=action
                 try:
                     if action in ("connect","remote_clear"):
                         session=None;release();launch()
@@ -162,21 +179,32 @@ class Runtime:
                             if not math.isfinite(dy):raise ValueError("Invalid scroll")
                             page.mouse.wheel(0,max(-1200,min(1200,dy)))
                         elif action=="remote_save":
+                            stage="IDENTITY"
+                            self.set_browser("verifying","Checking the signed-in SkillCode account…")
                             identity=verify()
+                            stage="REGISTER"
+                            self.set_browser("verifying","Account verified. Checking instructor approval…",clear=True)
                             user=self.store.register(identity)
                             if self.closed:raise IdentityError("Session closed")
                             if user["status"]!="active":
                                 release();self.set_browser("pending","This verified SkillCode account needs administrator approval. Sign in again after approval.",clear=True)
                                 continue
-                            # Only server-verified ID can select a workspace.
+                            # Capture the browser session before claiming a database
+                            # lease, avoiding stale leases if Chromium fails.
+                            stage="SESSION"
+                            self.set_browser("verifying","Saving the private browser session…",clear=True)
+                            session=snapshot()
+                            stage="WORKSPACE"
+                            self.set_browser("verifying","Opening your private workspace and checking previous feedback…",clear=True)
                             saved=self.store.acquire(user["_id"],self.lease,{"months":{},"profiles":copy.deepcopy(profiles)})
                             self.uid=user["_id"];self.user=user
                             self.state=saved;self.published_state=copy.deepcopy(saved)
-                            session=snapshot();release()
-                            with self.lock:self.connected=True;self.verified=True
+                            release()
+                            # Do not block sign-in on derived Atlas projections.
+                            # The authoritative workspace has already been opened.
+                            with self.lock:self.connected=True;self.verified=True;self.initial_projection_pending=True
                             self.set_browser("ready","Account verified. Your private workspace is ready.",clear=True)
-                            try:self.sync_collections()
-                            except Exception:self.logs.append("Projection synchronization failed; primary workspace retained")
+                            print("[V7.1] login verified; workspace opened",flush=True)
                         if page and action!="remote_save":
                             page.wait_for_timeout(350);self.update_frame(page)
                     else:
@@ -189,7 +217,19 @@ class Runtime:
                         session=snapshot()
                 except Exception as e:
                     if action in LOGIN_ACTIONS:
-                        msg=str(e) if isinstance(e,(IdentityError,ValueError,PermissionError)) else "Login operation failed. Start a fresh login or contact the administrator."
+                        # Report only stage and exception class/number; never
+                        # log exception repr, credentials, response body or PII.
+                        code=getattr(e,"code",None)
+                        diagnostic=f"{stage}/{type(e).__name__}"+(f"/{code}" if type(code) is int else "")
+                        print(f"[V7.1] login failure {diagnostic}",flush=True)
+                        if isinstance(e,(IdentityError,WorkspaceError)):msg=str(e)+f" [{diagnostic}]"
+                        elif action!="remote_save" and isinstance(e,ValueError):msg="Invalid browser action."
+                        else:
+                            descriptions={"IDENTITY":"SkillCode identity check failed.","REGISTER":"Account approval lookup failed in MongoDB.","SESSION":"Could not save this private browser session.","WORKSPACE":"Could not open or initialize your MongoDB workspace."}
+                            msg=descriptions.get(stage,"Login operation failed.")+f" [{diagnostic}]"
+                        if page and action=="remote_save":
+                            try:self.update_frame(page)
+                            except Exception:pass
                         self.set_browser("login" if page and action not in ("connect","remote_clear") else "error",msg,clear=not page or action in ("connect","remote_clear"))
                         if action in ("connect","remote_clear") or self.uid or not browser or not browser.is_connected():
                             release();self.set_browser("error",msg,clear=True)

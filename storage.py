@@ -11,6 +11,10 @@ def scoped_id(owner, key):
 
 def now(): return datetime.now(timezone.utc)
 
+class WorkspaceError(RuntimeError):
+    """An explicit, safe message about workspace state."""
+    pass
+
 class MongoStore:
     def __init__(self,uri,database,owner_provider_id):
         from pymongo import MongoClient, ASCENDING
@@ -68,13 +72,44 @@ class MongoStore:
             self.db.v7_workspaces.update_one({"_id":uid},{"$setOnInsert":{"instructor_id":uid,"state":initial,"legacy_source":source,"created_at":now()}},upsert=True)
         t=time.time()
         doc=self.db.v7_workspaces.find_one_and_update({"_id":uid,"instructor_id":uid,"$or":[{"lease_until":{"$lte":t}},{"lease_until":{"$exists":False}},{"lease_id":lease_id}]},{"$set":{"lease_id":lease_id,"lease_until":t+120}},return_document=ReturnDocument.AFTER)
-        if not doc: raise RuntimeError("Another session for this instructor is active. Sign out there or wait two minutes.")
+        if not doc: raise WorkspaceError("Another session for this instructor is active. Close the other session or wait two minutes, then retry.")
         # Seed global submission protection from migrated/restored confirmed rows.
-        for m in doc["state"]["months"].values():
+        # Always release our own lease if initialization fails, so a retry is
+        # possible without clearing any data or another session's lease.
+        try:
+            self.seed_workspace_claims(uid,doc["state"])
+            if not self.heartbeat(uid,lease_id):
+                raise WorkspaceError("Workspace reservation expired during initialization. Retry verification.")
+            return copy.deepcopy(doc["state"])
+        except Exception:
+            try:self.release(uid,lease_id)
+            except Exception:pass
+            raise
+    def seed_workspace_claims(self,uid,state):
+        from urllib.parse import urlsplit
+        from pymongo import UpdateOne
+        from pymongo.errors import BulkWriteError
+        keys=set()
+        for m in state["months"].values():
             for url,status in m.get("progress",{}).items():
                 if status in ("SUCCESS","SUCCESS_MANUAL","IN_FLIGHT","UNCERTAIN"):
-                    self.seed_claim(uid,url)
-        return copy.deepcopy(doc["state"])
+                    if not isinstance(url,str) or not url:
+                        raise WorkspaceError("Legacy report protection contains an invalid link. Migration stopped without submitting feedback.")
+                    keys.add(hashlib.sha256(urlsplit(url).path.rstrip("/").encode()).hexdigest())
+        # Idempotent bulk upserts preserve existing reservation owners.
+        # This avoids one network round trip per historical report on Atlas.
+        keys=sorted(keys)
+        for offset in range(0,len(keys),250):
+            batch=keys[offset:offset+250]
+            ops=[UpdateOne({"_id":key},{"$setOnInsert":{"instructor_id":uid,"created_at":now()}},upsert=True) for key in batch]
+            try:self.db.v7_report_claims.bulk_write(ops,ordered=False)
+            except BulkWriteError as e:
+                details=e.details or {}
+                errors=details.get("writeErrors",[])
+                if details.get("writeConcernErrors") or not errors or any(err.get("code")!=11000 for err in errors):raise
+                # A concurrent insert may race the upsert. Existing claims
+                # remain protected; retry once to match those documents.
+                self.db.v7_report_claims.bulk_write(ops,ordered=False)
     def claim(self,uid,url):
         from pymongo.errors import DuplicateKeyError
         from urllib.parse import urlsplit

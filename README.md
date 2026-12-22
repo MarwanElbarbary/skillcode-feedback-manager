@@ -1,4 +1,6 @@
-# SkillCode Feedback Manager V7
+# SkillCode Feedback Manager V7.1
+
+Existing V7 deployment: see UPDATE_V7_1.md for the login reliability update and deployment procedure. Keep all existing environment settings.
 Multi-instructor feedback workspace. Existing SkillCode accounts only: no second dashboard password or self-selected account identity.
 
 ## Features
@@ -30,5 +32,6 @@ Open http://127.0.0.1:8000. Production must use HTTPS and a single web worker/in
 python -m pip install httpx
 python tests_v7.py
 python tests_storage.py
+python tests_identity.py
 ```
 These tests use fake browser and database objects; no actual account credentials or student records. See TESTING.md.

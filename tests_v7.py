@@ -141,6 +141,20 @@ class V7Tests(unittest.TestCase):
         self.assertEqual(a.post("/api/logout",json={}).status_code,200)
         self.assertEqual(a.get("/api/state").status_code,401)
 
+    def test_verify_failure_has_safe_stage(self):
+        a=self.client()
+        def fail(uid,lease,defaults):raise RuntimeError("mock-sensitive-database-detail")
+        app.store.acquire=fail
+        self.assertEqual(a.post("/api/login/connect",json={}).status_code,200)
+        self.wait(a,"login")
+        self.assertEqual(a.post("/api/login/remote_type",json={"text":"owner"}).status_code,200)
+        self.wait(a,"login")
+        self.assertEqual(a.post("/api/login/remote_save",json={}).status_code,200)
+        s=self.wait(a,"login")
+        self.assertIn("WORKSPACE/RuntimeError",s["browser"]["message"])
+        self.assertNotIn("mock-sensitive",str(s))
+        self.assertEqual(a.get("/api/state").status_code,401)
+
     def test_automation_boundary(self):
         a,b=self.client(),self.client()
         self.login(a,"owner");self.login(b,"other",False)

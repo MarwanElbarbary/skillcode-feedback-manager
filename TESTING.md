@@ -10,3 +10,6 @@ Passed offline:
 - Identity verifier rejects an arbitrary API host and missing/invalid identifier types.
 
 Not tested against live SkillCode, real Chromium, a real Atlas cluster, a Docker build, or Render. The environment has no usable real Chromium executable or PyMongo installation. Browser and Mongo behavior were simulated. The exact real SkillCode current-account endpoint, stable ID field and configured owner's ID still require confirmation from DevTools. The deployment intentionally blocks login when these are absent. This is a candidate for an authorized controlled trial, not a production security audit.
+
+## V7.1
+See UPDATE_V7_1.md for additional offline identity and safe diagnostics checks. Live integration is still pending verification.

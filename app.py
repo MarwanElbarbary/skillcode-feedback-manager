@@ -20,7 +20,7 @@ try:
     if not os.getenv("MONGODB_URI"):raise RuntimeError("MongoDB URI required")
     store=MongoStore(os.environ["MONGODB_URI"],os.getenv("MONGODB_DB","skillcode"),verifier.owner_id)
 except Exception as e:storage_error="Storage or identity configuration failed: "+type(e).__name__
-app=FastAPI(title="SkillCode Feedback V7")
+app=FastAPI(title="SkillCode Feedback V7.1")
 gate=BrowserGate();sessions={};retiring=[];registry=threading.RLock();attempts=collections.defaultdict(collections.deque)
 
 def cookie(response,r):
