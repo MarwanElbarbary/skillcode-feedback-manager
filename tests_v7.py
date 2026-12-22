@@ -102,9 +102,21 @@ class V7Tests(unittest.TestCase):
     def wait(self,c,stop=None):
         for _ in range(300):
             v=c.get("/api/login/state");self.assertEqual(v.status_code,200,v.text);s=v.json()
-            if s.get("authenticated") or (not s["busy"] and (not stop or s["browser"]["status"]==stop)):return s
+            if s.get("authenticated"):return s
+            if s.get("ready_to_finish"):
+                if stop and stop!="ready":return s
+                return self.finish(c,s)
+            if not s["busy"] and (not stop or s["browser"]["status"]==stop):return s
             time.sleep(.02)
         self.fail(str(s))
+    def finish(self,c,state):
+        reply=c.post("/api/login/finish",data={"token":c.headers["x-token"],"nonce":state["finish_nonce"]})
+        self.assertEqual(reply.status_code,200,reply.text)
+        self.assertIn("SkillCode Feedback V7.2",reply.text)
+        match=re.search(r"const token='([^']+)'",reply.text)
+        self.assertIsNotNone(match)
+        c.headers["x-token"]=match[1]
+        return {"authenticated":True}
     def login(self,c,name,active=True):
         self.assertEqual(c.post("/api/login/connect",json={}).status_code,200)
         self.wait(c,"login")
@@ -114,6 +126,45 @@ class V7Tests(unittest.TestCase):
         self.wait(c,"login")
         self.assertEqual(c.post("/api/login/remote_save",json={}).status_code,200)
         return self.wait(c,"ready" if active else "pending")
+    def test_top_level_handoff_rotates_cookie_and_token(self):
+        a=self.client()
+        before=a.cookies.get(app.COOKIE)
+        before_token=a.headers["x-token"]
+        a.post("/api/login/connect",json={});self.wait(a,"login")
+        a.post("/api/login/remote_type",json={"text":"owner"});self.wait(a,"login")
+        a.post("/api/login/remote_save",json={})
+        ready=None
+        for _ in range(300):
+            reply=a.get("/api/login/state")
+            self.assertEqual(reply.status_code,200)
+            if reply.json().get("ready_to_finish"):
+                ready=reply.json()
+                self.assertNotIn("set-cookie",reply.headers);break
+            time.sleep(.02)
+        self.assertIsNotNone(ready)
+        # Polling did not authenticate or rotate the original session.
+        self.assertEqual(a.cookies.get(app.COOKIE),before)
+        self.assertEqual(a.get("/api/state").status_code,401)
+        bad=a.post("/api/login/finish",data={"token":before_token,"nonce":"wrong"})
+        self.assertEqual(bad.status_code,403)
+        self.assertEqual(a.get("/api/state").status_code,401)
+        self.assertTrue(self.finish(a,ready)["authenticated"])
+        self.assertNotEqual(a.cookies.get(app.COOKIE),before)
+        self.assertNotEqual(a.headers["x-token"],before_token)
+        # The dashboard works immediately after the top-level POST.
+        self.assertEqual(a.get("/api/state").status_code,200)
+        self.assertIn("Old Mock Student",str(a.get("/api/state").json()))
+        self.assertIn("Monthly workspace",a.get("/").text)
+        # Old pre-authentication cookie and token cannot read private records.
+        with TestClient(app.app) as old:
+            old.cookies.set(app.COOKIE,before)
+            old.headers["x-token"]=before_token
+            self.assertEqual(old.get("/api/state").status_code,401)
+            self.assertEqual(old.post("/api/login/finish",data={"token":before_token,"nonce":ready["finish_nonce"]}).status_code,401)
+        # New cookie with the old CSRF token is also rejected.
+        new_token=a.headers["x-token"];a.headers["x-token"]=before_token
+        self.assertEqual(a.get("/api/state").status_code,403);a.headers["x-token"]=new_token
+
     def test_two_instructors_and_legacy(self):
         a,b=self.client(),self.client()
         self.assertTrue(self.login(a,"owner")["authenticated"])

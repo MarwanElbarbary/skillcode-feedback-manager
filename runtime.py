@@ -38,7 +38,7 @@ class Runtime:
         self.store=store;self.verifier=verifier;self.gate=gate
         self.sid=secrets.token_urlsafe(32);self.token=secrets.token_urlsafe(32);self.lease=secrets.token_urlsafe(24)
         self.lock=threading.RLock();self.jobs=queue.Queue();self.stop_event=threading.Event();self.pause_event=threading.Event()
-        self.initial_projection_pending=False;self.closed=False;self.authenticated=False;self.verified=False;self.user=None;self.uid=None;self.connected=False;self.busy=False
+        self.finish_nonce=None;self.dashboard_seen=False;self.initial_projection_pending=False;self.closed=False;self.authenticated=False;self.verified=False;self.user=None;self.uid=None;self.connected=False;self.busy=False
         self.state={"months":{},"profiles":copy.deepcopy(profiles)}
         self.published_state=copy.deepcopy(self.state)
         self.logs=[];self.storage_error="";self.activity={"phase":"Idle","message":"Ready","period":"","rows":[],"done":0,"total":0}
@@ -204,7 +204,7 @@ class Runtime:
                             # The authoritative workspace has already been opened.
                             with self.lock:self.connected=True;self.verified=True;self.initial_projection_pending=True
                             self.set_browser("ready","Account verified. Your private workspace is ready.",clear=True)
-                            print("[V7.1] login verified; workspace opened",flush=True)
+                            print("[V7.2] login verified; workspace opened",flush=True)
                         if page and action!="remote_save":
                             page.wait_for_timeout(350);self.update_frame(page)
                     else:
@@ -221,7 +221,7 @@ class Runtime:
                         # log exception repr, credentials, response body or PII.
                         code=getattr(e,"code",None)
                         diagnostic=f"{stage}/{type(e).__name__}"+(f"/{code}" if type(code) is int else "")
-                        print(f"[V7.1] login failure {diagnostic}",flush=True)
+                        print(f"[V7.2] login failure {diagnostic}",flush=True)
                         if isinstance(e,(IdentityError,WorkspaceError)):msg=str(e)+f" [{diagnostic}]"
                         elif action!="remote_save" and isinstance(e,ValueError):msg="Invalid browser action."
                         else:

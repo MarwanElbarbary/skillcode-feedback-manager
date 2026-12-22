@@ -1,6 +1,6 @@
-# SkillCode Feedback Manager V7.1
+# SkillCode Feedback Manager V7.2
 
-Existing V7 deployment: see UPDATE_V7_1.md for the login reliability update and deployment procedure. Keep all existing environment settings.
+Existing V7 or V7.1 deployment: see UPDATE_V7_2.md for the authenticated dashboard handoff fix. Keep all existing environment settings and the same MongoDB database.
 Multi-instructor feedback workspace. Existing SkillCode accounts only: no second dashboard password or self-selected account identity.
 
 ## Features

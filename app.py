@@ -1,6 +1,8 @@
 """V7: SkillCode-only verified login, isolated instructor workspaces and queued jobs."""
 import os,time,secrets,threading,hmac,collections
 from pathlib import Path
+from urllib.parse import parse_qs
+from starlette.concurrency import run_in_threadpool
 from fastapi import FastAPI,Request,HTTPException
 from fastapi.responses import HTMLResponse,JSONResponse,Response
 from dotenv import load_dotenv
@@ -20,14 +22,15 @@ try:
     if not os.getenv("MONGODB_URI"):raise RuntimeError("MongoDB URI required")
     store=MongoStore(os.environ["MONGODB_URI"],os.getenv("MONGODB_DB","skillcode"),verifier.owner_id)
 except Exception as e:storage_error="Storage or identity configuration failed: "+type(e).__name__
-app=FastAPI(title="SkillCode Feedback V7.1")
+app=FastAPI(title="SkillCode Feedback V7.2")
 gate=BrowserGate();sessions={};retiring=[];registry=threading.RLock();attempts=collections.defaultdict(collections.deque)
 
 def cookie(response,r):
     response.set_cookie(COOKIE,r.sid,httponly=True,secure=CLOUD,samesite="strict",path="/",max_age=ABSOLUTE_SECONDS)
     return response
 
-def retire(r):
+def retire(r,reason="explicit_signout"):
+    print(f"[V7.2] session retired: {reason}",flush=True)
     with registry:
         sessions.pop(r.sid,None)
         if r not in retiring:retiring.append(r)
@@ -47,13 +50,13 @@ def janitor():
             try:
                 if not r.closed:
                     expired=time.time()-r.created> (ABSOLUTE_SECONDS if r.authenticated else 600) or (not r.busy and time.time()-r.last_seen>IDLE_SECONDS)
-                    if expired:retire(r)
+                    if expired:retire(r,"expired")
                 if r.uid and r.thread.is_alive():
                     if not store.heartbeat(r.uid,r.lease):
-                        retire(r)
-            except Exception:
+                        retire(r,"workspace_lease_lost")
+            except Exception as e:
                 # A failing heartbeat prevents all later writes through the lease filter.
-                retire(r)
+                retire(r,"heartbeat_failure/"+type(e).__name__)
         with registry:
             retiring[:]=[r for r in retiring if r.thread.is_alive()]
 threading.Thread(target=janitor,daemon=True).start()
@@ -61,14 +64,22 @@ threading.Thread(target=janitor,daemon=True).start()
 def get_runtime(req,auth=False,csrf=True):
     sid=req.cookies.get(COOKIE,"")
     with registry:r=sessions.get(sid)
-    if not r or r.closed:raise HTTPException(401,"Sign in to SkillCode")
-    if csrf and not hmac.compare_digest(req.headers.get("x-token",""),r.token):raise HTTPException(403,"Invalid session token")
+    if not r or r.closed:
+        reason="cookie_missing" if not sid else "session_not_found"
+        if req.url.path in ("/","/api/state","/api/login/finish"):
+            print(f"[V7.2] {req.url.path}: {reason}",flush=True)
+        raise HTTPException(401,"Sign in to SkillCode")
+    if csrf and not hmac.compare_digest(req.headers.get("x-token",""),r.token):
+        if req.url.path in ("/api/state","/api/login/state"):print(f"[V7.2] {req.url.path}: csrf_mismatch",flush=True)
+        raise HTTPException(403,"Invalid session token")
     if time.time()-r.created>(ABSOLUTE_SECONDS if r.authenticated else 600):
-        retire(r);raise HTTPException(401,"Session expired")
+        retire(r,"expired");raise HTTPException(401,"Session expired")
     if auth:
-        if not r.authenticated or not r.uid:raise HTTPException(401,"Verify your SkillCode account first")
+        if not r.authenticated or not r.uid:
+            if req.url.path=="/api/state":print("[V7.2] dashboard request arrived with pre-authentication session",flush=True)
+            raise HTTPException(401,"Verify your SkillCode account first")
         if not store.permitted(r.uid):
-            retire(r);raise HTTPException(403,"Instructor account is disabled")
+            retire(r,"account_disabled");raise HTTPException(403,"Instructor account is disabled")
     r.last_seen=time.time()
     return r
 
@@ -112,9 +123,13 @@ def home(request:Request):
     except HTTPException:r=new_runtime(request)
     if r.authenticated:
         if not store.permitted(r.uid):
-            retire(r);return HTMLResponse("Account disabled. Contact the administrator.",403)
+            retire(r,"account_disabled");return HTMLResponse("Account disabled. Contact the administrator.",403)
         page="index.html"
     else:page="login.html"
+    print("[V7.2] home rendered "+("dashboard" if r.authenticated else "login"),flush=True)
+    return render_page(r,page)
+
+def render_page(r,page):
     html=(ROOT/page).read_text(encoding="utf8").replace("__TOKEN__",r.token)
     return cookie(HTMLResponse(html),r)
 
@@ -122,14 +137,67 @@ def home(request:Request):
 def login_state(request:Request):
     r=get_runtime(request)
     with r.lock:
-        if not r.authenticated and r.verified and r.uid and not r.busy:
-            # Rotate pre-authentication cookie after server-verified login.
-            with registry:
-                if sessions.get(r.sid) is not r:raise HTTPException(401,"Session expired")
-                sessions.pop(r.sid);r.sid=secrets.token_urlsafe(32);sessions[r.sid]=r;r.authenticated=True;r.created=time.time()
-            return cookie(JSONResponse({"authenticated":True}),r)
         if r.authenticated:return {"authenticated":True}
+        # Polling is read-only; do not replace the cookie in a background
+        # fetch. The top-level form submission completes the transition.
+        if r.verified and r.uid and not r.busy:
+            if not r.finish_nonce:r.finish_nonce=secrets.token_urlsafe(24)
+            return {**r.login_state(),"ready_to_finish":True,"finish_nonce":r.finish_nonce}
         return r.login_state()
+
+def finish_error(msg,status):
+    # Only fixed, application-owned messages are passed to this HTML.
+    return HTMLResponse("<!doctype html><html><meta charset='utf-8'><title>Workspace sign-in</title><main style='max-width:680px;margin:60px auto;font:16px system-ui'><h1>Workspace sign-in</h1><p>"+msg+"</p><p><a href='/'>Return to the sign-in page</a></p></main></html>",status_code=status)
+
+def finish_verified_login(request,token,nonce):
+    try:r=get_runtime(request,csrf=False)
+    except HTTPException:
+        return finish_error("Your pre-login session expired or the browser did not send its cookie. Open SkillCode login again.",401)
+    with r.lock:
+        if not hmac.compare_digest(token,r.token):
+            print("[V7.2] finish rejected: csrf_mismatch",flush=True)
+            return finish_error("Sign-in confirmation token was not accepted. Return to the sign-in page.",403)
+        if r.authenticated or not r.verified or not r.uid or r.busy:
+            print("[V7.2] finish rejected: not_ready",flush=True)
+            return finish_error("The verified workspace is not ready. Return to the sign-in page.",409)
+        if not r.finish_nonce or not hmac.compare_digest(nonce,r.finish_nonce):
+            print("[V7.2] finish rejected: nonce_mismatch",flush=True)
+            return finish_error("Sign-in confirmation expired. Return to the sign-in page.",403)
+        try:
+            if not store.permitted(r.uid) or not store.heartbeat(r.uid,r.lease):
+                retire(r,"approval_or_lease_lost_at_finish")
+                return finish_error("The approved workspace is no longer available. Sign in again.",403)
+        except Exception as e:
+            print("[V7.2] finish storage check failed: "+type(e).__name__,flush=True)
+            return finish_error("MongoDB was unavailable during the final session check. Try again shortly.",503)
+        # The top-level navigation rotates the authenticated cookie AND CSRF
+        # token and returns the private dashboard directly. No follow-up
+        # reload can accidentally request the page with the old cookie.
+        with registry:
+            if sessions.get(r.sid) is not r or r.closed:
+                return finish_error("Your session expired. Return to the sign-in page.",401)
+            sessions.pop(r.sid)
+            r.sid=secrets.token_urlsafe(32)
+            r.token=secrets.token_urlsafe(32)
+            sessions[r.sid]=r
+            r.authenticated=True;r.created=time.time();r.finish_nonce=None
+        print("[V7.2] dashboard handoff completed; authenticated cookie sent",flush=True)
+        return render_page(r,"index.html")
+
+@app.post("/api/login/finish")
+async def login_finish(request:Request):
+    if request.headers.get("content-type","").split(";")[0]!="application/x-www-form-urlencoded":
+        return finish_error("This sign-in confirmation requires the workspace form.",400)
+    raw=await request.body()
+    if len(raw)>4096:return finish_error("Invalid sign-in confirmation.",400)
+    try:
+        vals=parse_qs(raw.decode("utf8"),strict_parsing=True,max_num_fields=2)
+        if set(vals)!={"token","nonce"} or any(len(v)!=1 for v in vals.values()):
+            raise ValueError()
+        token=vals["token"][0];nonce=vals["nonce"][0]
+    except (ValueError,UnicodeError):
+        return finish_error("Invalid sign-in confirmation.",400)
+    return await run_in_threadpool(finish_verified_login,request,token,nonce)
 
 @app.post("/api/login/{action}")
 def login_action(action:str,d:dict,request:Request):
@@ -148,7 +216,13 @@ def browser_image(request:Request,kind:str="login",revision:int|None=None):
         return Response(data or b"",media_type="image/png",status_code=200 if data else 404)
 
 @app.get("/api/state")
-def state(request:Request):return get_runtime(request,auth=True).user_state()
+def state(request:Request):
+    r=get_runtime(request,auth=True)
+    with r.lock:
+        if not r.dashboard_seen:
+            r.dashboard_seen=True
+            print("[V7.2] first authenticated dashboard request accepted",flush=True)
+    return r.user_state()
 
 @app.get("/api/backup")
 def backup(request:Request):return get_runtime(request,auth=True).backup()

@@ -13,3 +13,6 @@ Not tested against live SkillCode, real Chromium, a real Atlas cluster, a Docker
 
 ## V7.1
 See UPDATE_V7_1.md for additional offline identity and safe diagnostics checks. Live integration is still pending verification.
+
+## V7.2
+All 12 offline tests passed (6 FastAPI integration tests, 1 storage test, 5 identity tests). The new handoff regression test verifies that the status poll is read-only, invalid nonces fail, the top-level POST returns the dashboard and rotates the cookie and CSRF token, the first dashboard API request and root reload succeed, and the old session is denied. Python and JavaScript syntax checks passed. The test environment uses mocked browser and storage clients; actual Render/Firefox behavior still requires a trial.
