@@ -1,0 +1,9 @@
+.env
+private_browser/
+private_state.*
+__pycache__/
+submission_diagnostics.txt
+private_*
+*.csv
+*.png
+*.json

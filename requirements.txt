@@ -1,0 +1,6 @@
+fastapi
+uvicorn
+playwright
+pymongo[srv]
+python-dotenv
+cryptography

@@ -1,1 +1,13 @@
-# skillcode-feedback-manager
+# SkillCode Feedback V2
+Local Windows web application. Not a Cloudflare deployment. Use Python 3.11+ with supported dependencies.
+1. Extract into a new folder. Run INSTALL.bat. Copy .env.example to .env and set MONGODB_URI and MONGODB_DB. Never share credentials.
+2. Run START.bat; wait for Uvicorn, then open http://127.0.0.1:8000.
+3. Select November 2026 and import roster.csv from your original November ZIP. Imported history is roster only, not verified submission history. Select December and collect using new report links, after logging in via Firefox.
+4. Review all levels and the fixed skill profiles. Expand monthly notes to edit the four defaults per level. Save, then preview. Close preview without manually submitting. Start evaluation only after checking the current month and profiles.
+5. History selector opens stored months. CSV and summary export saved data. Uncertain and in-flight submissions are blocked from automatic retry; verify them on SkillCode manually. Existing Mongo workspace is copied to a separate workspace_v2 on first save, not overwritten. Local mode uses private_state_v2.json. No credentials or student data are bundled.
+Limitations: live login, actual skill labels, and API confirmation have not been tested against SkillCode. The script stops on unknown skills or identity mismatch. API confirmation uses the original endpoint; redirect alone is not treated as proof. No automatic retrieval of reports already on the website; history is collected/imported data. Notes are starter templates, not newly generated monthly. Do not deploy this local-only server publicly.
+
+V3: Live activity and per-student discovery, default Normal for new students, explicit reuse of levels from an earlier month, search and bulk Normal. Existing MongoDB workspace_v2 is retained. Live discovery is provisional until collection succeeds. Local-only; no live SkillCode test performed. Copy .env from V2, and if using local storage copy private_state_v2.json. Do not run both versions simultaneously.
+
+## V5 update
+Copy your existing .env into this folder and stop V4 before starting V5. Keep a copy of the old project. The workspace_v2 document remains authoritative; pre_v5_backup is created once, and separate collections are synchronized projections. Existing projection records are not deleted automatically. Use a dedicated database. Do not edit projections directly. Backup JSON contains private student data; keep it secure. Restore merges protected report records and keeps a local pre-restore snapshot. Historical CSV imports do not prove submission. Smart Notes uses local templates, not an AI API. Live SkillCode and Atlas integration have not been tested in this environment.
